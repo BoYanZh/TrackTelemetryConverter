@@ -137,19 +137,24 @@ class Channel:
         return float(self._timestamps[-1]) if len(self._timestamps) > 0 else -math.inf
 
     def avg_frequency(self):
-        if len(self._timestamps) >= 2:
-            dt = self.end() - self.start()
-            return len(self._timestamps) / dt if dt > 0 else 0.0
-        else:
+        """Average sample rate over the N - 1 intervals between N timestamps."""
+        if len(self._timestamps) < 2:
             return 0.0
+        dt = self.end() - self.start()
+        if not math.isfinite(dt) or dt <= 0:
+            return 0.0
+        return (len(self._timestamps) - 1) / dt
 
     def resample(self, start_time, end_time, frequency, mask_interp_gaps=False):
         if len(self._timestamps) == 0:
             return
 
-        num_msgs = math.floor(frequency * (end_time - start_time))
-        if num_msgs < 1:
+        if end_time <= start_time:
             return
+        # Even a positive-duration clip shorter than one period has a sample
+        # on the requested grid; retaining its raw timestamps would lie about
+        # the exported clock.
+        num_msgs = max(1, math.floor(frequency * (end_time - start_time)))
         dt_step = 1.0 / frequency
 
         src_t = self._timestamps

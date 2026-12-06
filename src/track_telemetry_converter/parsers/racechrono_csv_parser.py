@@ -4,9 +4,13 @@ Extracted from the original DataLog.racechrono_log methods with identical behavi
 from __future__ import annotations
 
 import math
+import re
+
+import numpy as np
 
 from ..channels import (
     CH_ACCELERATOR_POS,
+    CH_AMBIENT_TEMP,
     CH_BRAKE_POS,
     CH_BRAKE_PRESS,
     CH_CG_ACCEL_LAT,
@@ -57,6 +61,45 @@ def _norm_header(name):
     return name.lower().strip().replace("_", " ").replace("-", " ")
 
 
+# Format 2 uses display labels instead of the identifiers in older exports.
+_DISPLAY_ALIASES = {
+    "lap #": "lap number",
+    "distance": "distance traveled",
+    "lateral acceleration": "lateral acc",
+    "longitudinal acceleration": "longitudinal acc",
+    "combined acceleration": "combined acc",
+    "accelerator position": "accelerator pos",
+    "throttle position": "throttle pos",
+    "brake position": "brake pos",
+    "coolant temperature": "coolant temp",
+    "engine oil temperature": "engine oil temp",
+    "air temperature": "air temp",
+    "intake temperature": "intake temp",
+    "wheel speed front left": "wheelspeedfl",
+    "wheel speed front right": "wheelspeedfr",
+    "wheel speed rear left": "wheelspeedrl",
+    "wheel speed rear right": "wheelspeedrr",
+}
+
+
+def _header_details(raw_name):
+    """Return lookup key, inline units and source without losing provenance.
+
+    Only documented CAN/calculated source suffixes are canonicalized; raw IMU
+    axes and unknown source-qualified channels must not acquire vehicle semantics.
+    """
+    normalized = _norm_header(raw_name)
+    match = re.fullmatch(r"(.*?)\s+\(([^()]*)\)(?:\s+\*(canbus|calc))?", normalized)
+    if match:
+        base, units, source = match.groups()
+    else:
+        base, units, source = normalized, "", None
+    key = _DISPLAY_ALIASES.get(base, base)
+    if key == "speed" and source == "canbus":
+        key = "speedv"  # Keep vehicle/wheel speed separate from GPS ground speed.
+    return key, units, source
+
+
 def _find_racechrono_header(log_lines):
     """Return the table header row index, or -1 (with an error) if absent."""
     import csv
@@ -101,7 +144,7 @@ def _build_racechrono_columns(data_log, channel_names, unit_row, is_aim_csv=Fals
     canonical MoTeC units; see _parse_racechrono_rows for the row loop.
     """
     # Check if yaw_rate exists, otherwise check for y_rate_of_rotation / z_rate_of_rotation / GPS Gyro
-    has_yaw = any(_norm_header(h) in ["yaw rate", "gps gyro", "chassis yaw rate"] for h in channel_names)
+    has_yaw = any(_header_details(h)[0] in ["yaw rate", "gps gyro", "chassis yaw rate"] for h in channel_names)
 
     # Base mapping from typical RaceChrono / AiM / MoTeC columns to MoTeC terminology and units.
     rc_to_motec_map = {
@@ -122,6 +165,7 @@ def _build_racechrono_columns(data_log, channel_names, unit_row, is_aim_csv=Fals
         "lean_angle": {"name": CH_LEAN_ANGLE, "units": "deg"},
         "longitudinal_acc": {"name": CH_CG_ACCEL_LON, "units": "G"},
         "accelerator_pos": {"name": CH_ACCELERATOR_POS, "units": "%"},
+        "throttle_pos": {"name": CH_THROTTLE_POS, "units": "%"},
         "brake_pos": {"name": CH_BRAKE_POS, "units": "%"},
         "brake_pressure": {"name": CH_BRAKE_PRESS, "units": "kPa"},
         "coolant_temp": {"name": CH_COOLANT_TEMP, "units": "C"},
@@ -147,6 +191,8 @@ def _build_racechrono_columns(data_log, channel_names, unit_row, is_aim_csv=Fals
         "oiltemp": {"name": CH_ENGINE_OIL_TEMP, "units": "C"},
         "ect": {"name": CH_COOLANT_TEMP, "units": "C"},
         "intake air temp": {"name": CH_INTAKE_TEMP, "units": "C"},
+        "intake temp": {"name": CH_INTAKE_TEMP, "units": "C"},
+        "air temp": {"name": CH_AMBIENT_TEMP, "units": "C"},
         "oilpressure0": {"name": CH_ENGINE_OIL_PRESS, "units": "kPa"},
         "yawrate": {"name": CH_YAW_RATE, "units": "deg/s"},
         "imu yaw": {"name": CH_YAW_RATE, "units": "deg/s"},
@@ -160,12 +206,6 @@ def _build_racechrono_columns(data_log, channel_names, unit_row, is_aim_csv=Fals
         "gps latitude": {"name": CH_GPS_LATITUDE, "units": "deg"},
         "gps longitude": {"name": CH_GPS_LONGITUDE, "units": "deg"},
         "corr dist": {"name": CH_CORR_DIST, "units": "m"},
-        # RaceChrono dynamic-column exports. These source-qualified names exceed
-        # MoTeC LD's 32-byte channel-name field, so map the measured CAN values
-        # to their standard names before writing.
-        "longitudinal acceleration (g) *canbus": {"name": CH_CG_ACCEL_LON, "units": "G"},
-        "combined acceleration (g) *canbus": {"name": CH_G_COMBINED, "units": "G"},
-        "engine oil temperature (.c) *canbus": {"name": CH_ENGINE_OIL_TEMP, "units": "C"},
     }
 
     # Map keys are matched against underscore/dash-normalized headers.
@@ -173,9 +213,9 @@ def _build_racechrono_columns(data_log, channel_names, unit_row, is_aim_csv=Fals
 
     # Fallback for yaw rate if not named "yaw_rate" or "gps gyro"
     if not has_yaw:
-        if "z rate of rotation" in [_norm_header(h) for h in channel_names]:
+        if "z rate of rotation" in [_header_details(h)[0] for h in channel_names]:
             rc_to_motec_map["z rate of rotation"] = {"name": CH_YAW_RATE, "units": "deg/s"}
-        elif "y rate of rotation" in [_norm_header(h) for h in channel_names]:
+        elif "y rate of rotation" in [_header_details(h)[0] for h in channel_names]:
             rc_to_motec_map["y rate of rotation"] = {"name": CH_YAW_RATE, "units": "deg/s"}
 
     # Explicitly ignore uncalibrated raw IMU channels
@@ -183,9 +223,6 @@ def _build_racechrono_columns(data_log, channel_names, unit_row, is_aim_csv=Fals
         "x acc",
         "y acc",
         "z acc",
-        # Prefer the measured CAN value below over RaceChrono's calculated
-        # longitudinal acceleration. Their LD-truncated names collide.
-        "longitudinal acceleration (g) *calc",
     }
 
     active_columns = []
@@ -204,15 +241,15 @@ def _build_racechrono_columns(data_log, channel_names, unit_row, is_aim_csv=Fals
     aim_gr86_pps = (is_aim_csv and "GR86" in vehicle.upper())
 
     for i, raw_name in enumerate(channel_names):
-        raw_lower = _norm_header(raw_name)
+        raw_lower, inline_unit, source = _header_details(raw_name)
         if not raw_name or raw_lower in ignored_columns:
             continue
 
         if raw_lower == "lap number" or raw_lower == "lap":
             lap_number_idx = i + 1
 
-        unit_str = ""
-        if unit_row and i + 1 < len(unit_row):
+        unit_str = inline_unit
+        if unit_row and i + 1 < len(unit_row) and unit_row[i + 1]:
             unit_str = unit_row[i + 1]
 
         if raw_lower in rc_to_motec_map:
@@ -233,6 +270,10 @@ def _build_racechrono_columns(data_log, channel_names, unit_row, is_aim_csv=Fals
 
         col_unit_map[raw_name] = unit_str.lower()
         priority = _YAW_PRIORITY.get(raw_lower, 10)
+        if source == "canbus":
+            priority = 20
+        elif source == "calc":
+            priority = 5
 
         if motec_name not in data_log.channels:
             data_log.add_channel(motec_name, motec_units, float, 0)
@@ -261,20 +302,27 @@ def _build_racechrono_columns(data_log, channel_names, unit_row, is_aim_csv=Fals
     # The fused multiply-add form is bit-identical to the original
     # per-branch expressions (adding +0.0 / multiplying by 1.0 are exact).
     col_specs = []
+    speed_channels = {CH_GROUND_SPEED, CH_VEHICLE_SPEED, CH_WHEEL_SPEED_FL,
+                      CH_WHEEL_SPEED_FR, CH_WHEEL_SPEED_RL, CH_WHEEL_SPEED_RR}
     for col_idx, name, raw_name in active_columns:
-        cell_lower = _norm_header(raw_name)
+        cell_lower = _header_details(raw_name)[0]
         unit_lower = col_unit_map.get(raw_name, "")
+        target_unit = data_log.channels[name].units.lower()
         factor, offset = 1.0, 0.0
-        if cell_lower == "speed" and unit_lower in ("", "m/s"):
+        if (target_unit == "km/h" and (
+                (cell_lower == "speed" and unit_lower == "")
+                or (name in speed_channels and unit_lower == "m/s"))):
             factor = 3.6
-        elif unit_lower == "mph":
+        elif unit_lower == "mph" and target_unit == "km/h":
             factor = 1.60934
-        elif unit_lower == "psi" and name == CH_BRAKE_PRESS:
+        elif unit_lower == "psi" and target_unit == "kpa":
             factor = 6.89476
-        elif unit_lower == "f":
+        elif unit_lower in ("f", ".f", "°f") and target_unit == "c":
             factor, offset = 5.0 / 9.0, -32.0
-        elif unit_lower == "bar" and "press" in name.lower():
+        elif unit_lower == "bar" and target_unit == "kpa":
             factor = 100.0
+        elif target_unit == "m" and unit_lower in ("km", "mi", "ft"):
+            factor = {"km": 1000.0, "mi": 1609.344, "ft": 0.3048}[unit_lower]
         elif cell_lower in ("yaw rate", "z rate of rotation", "y rate of rotation",
                               "gps gyro", "imu yaw") and name == CH_YAW_RATE:
             # The whole recorded-yaw family shares one sign convention here:
@@ -290,7 +338,7 @@ def _build_racechrono_columns(data_log, channel_names, unit_row, is_aim_csv=Fals
 def _record_racechrono_provenance(data_log, winners, aim_gr86_pps=False):
     """Record pedal semantics and yaw source for the winning columns."""
     pedal_raw = winners.get(CH_ACCELERATOR_POS)
-    if pedal_raw is not None and _norm_header(pedal_raw) == "accelerator pos":
+    if pedal_raw is not None and _header_details(pedal_raw)[0] == "accelerator pos":
         record_channel_provenance(
             data_log, CH_ACCELERATOR_POS, pedal_raw,
             power_semantics="accelerator_pedal",
@@ -580,6 +628,26 @@ def _build_timing_laps(data_log, laps_timing):
     return lap_items, fastest_lap, fastest_dur
 
 
+def _normalize_fragment_clock(data_log):
+    """Keep fragment-local elapsed counters out of the continuous LD clock."""
+    clock = data_log.channels.get(CH_RUNNING_TIME)
+    if clock is None or len(clock.values) < 2 or not np.isfinite(clock.values[0]):
+        return
+    continuous = clock.timestamps - clock.timestamps[0] + clock.values[0]
+    if np.allclose(clock.values, continuous, rtol=0, atol=0.01):
+        return
+    # Preserve the exported recorder counters for inspection; they can reset
+    # after pauses even though the CSV's Unix timestamp axis remains monotonic.
+    source_name = "RaceChrono Elapsed Time"
+    suffix = 1
+    while source_name in data_log.channels:
+        source_name = f"RaceChrono Elapsed Time {suffix}"
+        suffix += 1
+    data_log.add_channel(source_name, clock.units, float, clock.decimals)
+    data_log.channels[source_name].set_samples(clock.timestamps, clock.values)
+    clock.set_samples(clock.timestamps, continuous)
+
+
 def parse_racechrono_log(data_log, log_lines, target_lap=None):
     """ Creates channels populated with messages from a RaceChrono CSV log file.
 
@@ -623,6 +691,8 @@ def parse_racechrono_log(data_log, log_lines, target_lap=None):
 
     # Track lap timing metadata
     laps_timing = _parse_racechrono_rows(log_lines, header_idx, col_specs, lap_number_idx, target_lap_str)
+    if any(_norm_header(name) == "session fragment #" for name in channel_names):
+        _normalize_fragment_clock(data_log)
     # Fallback: derive Chassis Yaw Rate from GPS Heading derivative if missing
     derive_yaw_rate_from_gps_heading(data_log)
 

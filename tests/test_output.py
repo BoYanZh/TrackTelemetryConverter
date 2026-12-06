@@ -1,11 +1,26 @@
 """Output verification rejects corruption and rolls back a partially committed pair."""
 
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
 from track_telemetry_converter import output
+
+
+def test_direction_suffix_cannot_replace_another_batch_input(tmp_path):
+    from track_telemetry_converter.conversion import _maybe_apply_direction_suffix
+
+    source = tmp_path / "session.csv"
+    other = tmp_path / "session_cw.vbo"
+    other.write_bytes(b"original telemetry")
+    protected = frozenset({output.os.path.normcase(output.os.path.realpath(other))})
+    args = SimpleNamespace(log=str(source), force=True, _protected_sources=protected)
+    ld, ldx, vbo = (str(tmp_path / f"session.{suffix}") for suffix in ("ld", "ldx", "vbo"))
+    with pytest.raises(ValueError, match="refusing to replace input file"):
+        _maybe_apply_direction_suffix(args, None, ld, ldx, [ld, ldx, vbo], direction="cw")
+    assert other.read_bytes() == b"original telemetry"
 
 
 def test_duplicate_output_targets_are_rejected_even_with_force(tmp_path):
@@ -84,4 +99,38 @@ def test_pair_commit_rolls_back_first_target_when_second_replace_fails(tmp_path,
         else:
             assert not target.exists()
     assert staged[1].read_bytes() == b"new"
+    assert not list(tmp_path.glob(".motec_*"))
+
+
+@pytest.mark.parametrize("existing", [False, True])
+@pytest.mark.parametrize("failure", ["no_data", "writer_error", "replace_error"])
+def test_auxiliary_failure_preserves_previous_destination(tmp_path, monkeypatch, existing, failure):
+    target = tmp_path / "session.csv"
+    if existing:
+        target.write_bytes(b"previous export")
+
+    def writer(path, payload, *, wallclock):
+        assert wallclock is True
+        assert Path(path).parent == target.parent
+        assert Path(path) != target
+        Path(path).write_bytes(payload)
+        if failure == "writer_error":
+            raise RuntimeError("export failed halfway")
+        return failure != "no_data"
+
+    def fail_replace(source, destination):
+        raise PermissionError("destination locked")
+
+    if failure == "replace_error":
+        monkeypatch.setattr(output, "_replace_with_retry", fail_replace)
+    if failure == "no_data":
+        assert not output.atomic_write_auxiliary(writer, target, b"partial", wallclock=True)
+    else:
+        error = RuntimeError if failure == "writer_error" else PermissionError
+        with pytest.raises(error):
+            output.atomic_write_auxiliary(writer, target, b"partial", wallclock=True)
+    if existing:
+        assert target.read_bytes() == b"previous export"
+    else:
+        assert not target.exists()
     assert not list(tmp_path.glob(".motec_*"))

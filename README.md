@@ -88,6 +88,14 @@ track-telemetry session.fit AUTO --csv --csv-wallclock
 track-telemetry session.rcz AUTO --g-source sensor --frequency 25
 ```
 
+`--frequency` accepts whole-number rates from 1 to 65535 Hz, matching the LD
+channel header's integer clock. The default `auto` rounds the detected rate to
+the nearest integer (minimum 1 Hz) before resampling, so timestamps and LD
+playback agree. Explicit fractional, nonfinite, zero, or out-of-range rates are
+rejected before output. Positive-duration clips shorter than one sample period
+retain one sample at the selected cadence. Optional DLAP export requires at
+least two resampled GPS samples; choose a higher integer rate for shorter clips.
+
 Inspect a file without creating MoTeC outputs. The command writes a versioned,
 privacy-safe JSON report to stdout. It omits sample values, GPS coordinates,
 session metadata, and the input path. Use `--debug-report` to also save the
@@ -168,11 +176,34 @@ existing outputs are skipped unless `--force` is given. Add `--recursive` to
 include subdirectories. Use `--exclude-dir ignore` to avoid entering any
 subdirectory named `ignore`, or `--exclude-dir data/practice` to skip just that
 directory. Relative paths resolve from the working directory. The option is
-repeatable; excluded files do not count as skips.
+repeatable; excluded files do not count as skips. `--output-dir exports/` puts
+outputs into one flat directory, preserving dots in input stems (for example,
+`session.1.csv` becomes `session.1.ld`). Identical filenames from different
+subdirectories still share the same destination; existing-output rules apply.
+With `--jobs N`, inputs with overlapping output names (including RCZ
+sessions/stints and auxiliary exports) run in sorted input order within each
+conflict group; independent groups still run in parallel. This preserves
+first-writer wins without `--force` and last-writer wins with it, without racing
+existing-output checks. Unknown output plans conservatively use serial
+conversion. No output may replace another input in the same batch, even through
+a hardlink or with `--force`; conflicting exports fail before writing their files.
+
+Batch reruns exclude recognizable generated CSV/VBO/DLAP exports (and ACTI
+`_gps` logs) only when a live source, matching output names, and a valid LD/LDX
+companion pair agree with a complete replay of the source and export contents.
+This includes RCZ session/stint fanout. A filename suffix or generator banner
+alone is not enough: orphaned, linked, or ambiguous files remain inputs and are
+protected. Replay can require parsing the original again; if changed conversion
+settings or modified input data prevent an exact match, use a separate output
+directory rather than expecting `--force` to override this protection.
+For bidirectional ACTI profiles, `--direction-suffix` may require parsing on a
+rerun to establish the actual destination; an existing opposite-direction file
+does not make the source eligible to skip.
 
 RaceChrono backup archives are skipped with a notice
 unless `--session all` is passed, in which case each archive expands under its
-own `<backup>_sessions/` directory. `--output`, `--session ID`, `--stint`, and
+own `<backup>_sessions/` directory, or the shared `--output-dir` when supplied.
+`--output`, `--session ID`, `--stint`, and
 `--lap` cannot be combined with directory mode.
 
 Run `track-telemetry --help` for the authoritative option list.
@@ -203,6 +234,14 @@ or depend on its private state format.
 
 ## Behavior
 
+- RaceChrono CSV supports both identifier headers with a separate units row and
+  Format 2 display headers such as `Latitude (deg)` and `RPM (rpm) *canbus`.
+  GPS speed stays distinct from CAN vehicle speed; measured CAN acceleration
+  takes precedence over calculated duplicates. Known channels are converted to
+  their canonical units; unmapped channels keep their original values and units.
+  For fragmented sessions, reset elapsed counters are preserved as `RaceChrono
+  Elapsed Time`, while `Running Time` follows the continuous timestamp axis.
+
 - RCZ sessions with multiple stints are split automatically when `--stint all`
   is used.
 - RaceChrono backup archives are detected without extraction. They produce no
@@ -223,16 +262,24 @@ or depend on its private state format.
 - An RCZ leading segment that starts at 5 km/h or faster is retained as a
   `Partial Out Lap`, with a warning that the source recording began mid-lap.
 - `.ld` and `.ldx` are staged, parsed back, and committed as a pair.
+  Each auxiliary export is also staged before replacing its destination, so
+  hardlinked output names become independent files and a failed auxiliary write
+  preserves that destination's previous contents. This is not an all-formats
+  transaction: an auxiliary failure does not roll back the completed LD/LDX pair.
 - `--force` is required to replace existing generated files.
 - `--g-source {auto,sensor,calc}` selects hardware or GPS-derived G channels.
 - GPS heading follows the shorter arc during resampling (359° to 1° passes
   through north, not south). With `--mask-interp-gaps`, continuous channels
-  leave sampling gaps longer than one second as `NaN`. Yaw rate derived from
-  a recorded heading resumes after the gap without using pre-gap samples.
+  leave sampling gaps longer than one second as `NaN`. Heading synthesized
+  from GPS positions preserves those missing intervals too. Derived yaw resumes
+  independently after each gap; duplicate timestamps use the last heading for
+  differentiation without changing the recorded rows.
 - Venue falls back to GPS-area detection when filename/metadata name no
   known track (e.g. AiM free text like "new track 01"); an explicit
   `--venue_name` is never overridden.
 - `--csv`, `--vbo`, `--dlap`, `--gpx`, and `--kml` add optional exports.
+  VBO retains the UTC origin when available. DLAP aligns GPS and OBD on the
+  same session clock and leaves unavailable OBD fields empty.
 - `--vbo-columns` selects a subset of VBO extra columns, or renames them
   (`CustomName=Channel Name`); defaults to all available extras.
 

@@ -14,6 +14,7 @@ from .channels import (
     CH_GPS_LONGITUDE,
     CH_GROUND_SPEED,
     CH_RUNNING_TIME,
+    CH_YAW_RATE,
     TRACK_BEACONS,
 )
 from .models import Channel
@@ -181,6 +182,16 @@ class DataLog:
             if channel_name in self.channel_metadata:
                 self.channel_metadata[channel_name]["sample_rate"] = frequency
                 self.channel_metadata[channel_name]["resampled"] = True
+        if (mask_interp_gaps
+                and self.metadata.get("yaw_rate_source") == "gps_heading_derivative"
+                and CH_GPS_HEADING in self.channels and CH_YAW_RATE in self.channels):
+            # Parsers may derive yaw before gaps are known. Masking the old
+            # derivative cannot undo a turn already spread onto gap endpoints;
+            # recompute from the masked heading, but never replace recorded yaw.
+            from .derived import derive_yaw_rate_from_gps_heading
+
+            del self.channels[CH_YAW_RATE]
+            derive_yaw_rate_from_gps_heading(self)
         return frequency
 
     def detect_beacons(self, min_speed_kmh=30.0, min_time_sec=15.0, min_lap_sec=40.0,
@@ -231,7 +242,7 @@ class DataLog:
         lat = np.ascontiguousarray(self.channels[CH_GPS_LATITUDE].values, dtype=np.float64)
         lon = np.ascontiguousarray(self.channels[CH_GPS_LONGITUDE].values, dtype=np.float64)
         times = np.ascontiguousarray(self.channels[CH_GPS_LATITUDE].timestamps, dtype=np.float64)
-        dur = self.duration()
+        start, end = self.start(), self.end()
 
         beacons = []
         for t in traps:
@@ -251,9 +262,9 @@ class DataLog:
             mask = (inner <= dist[:-2]) & (inner <= dist[2:])
             mask &= inner <= 25.0
             t_inner = times[1:-1]
-            mask &= t_inner >= min_time_sec
-            if dur > 0:
-                mask &= (dur - t_inner) >= end_gate_sec
+            mask &= (t_inner - start) >= min_time_sec
+            if end > start:
+                mask &= (end - t_inner) >= end_gate_sec
             if spd_vals is not None:
                 mask &= spd_vals[1:-1] >= min_speed_kmh
             if t_hdg is not None and hdg_vals is not None:
@@ -261,7 +272,7 @@ class DataLog:
                 mask &= ang_diff <= 35.0
             cand_indices = (np.nonzero(mask)[0] + 1).tolist()
 
-            last_t = -999.0
+            last_t = -math.inf
             for idx in cand_indices:
                 t_val = times[idx]
                 if t_val - last_t >= min_lap_sec:

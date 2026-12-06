@@ -5,6 +5,7 @@ import argparse
 import json
 import math
 import os
+import re
 import sys
 import zipfile
 from dataclasses import replace
@@ -12,6 +13,8 @@ from dataclasses import replace
 from .conversion import (
     ConversionRequest,
     ConversionResult,
+    _direction_suffix_candidate_sets,
+    _output_paths,
 )
 from .conversion import (
     _csv_output_path as _csv_output_path,
@@ -22,6 +25,8 @@ from .conversion import (
 from .conversion import (
     convert as convert_request,
 )
+from .motec import MotecLog
+from .output import _file_identity
 from .parsers import SUPPORTED_INPUT_EXTENSIONS, auto_detect_log_type
 from .rcz_archive import discover_rcz_sessions, get_rcz_stints
 
@@ -164,7 +169,7 @@ def build_parser():
     parser.add_argument("--gearbox", type=str, default=None, choices=["mt", "at"],
                         help="Opt-in gearbox preset for derived gears: 'mt' (GR86/BRZ 6MT: 100,64,47,38,30,20) or 'at' (GR86/BRZ 6AT: 90,57,40,28,21,15)")
     parser.add_argument("--frequency", type=str, default="auto",
-                        help="Fixed frequency to resample all channels at (e.g. 20, 25, 50, 100 or 'auto', default: auto)")
+                        help="Resample at a whole-number frequency from 1 to 65535 Hz; 'auto' selects the nearest supported integer cadence (default: auto)")
     parser.add_argument("--gpx", action="store_true", help="Also generate GPX track file")
     parser.add_argument("--kml", action="store_true", help="Also generate KML Google Earth track file")
     parser.add_argument("--csv", action="store_true", help="Also generate CSV data file (RaceStudio / Excel import)")
@@ -243,11 +248,9 @@ def main(argv=None):
 
     if str(args.frequency).lower() != "auto":
         try:
-            if float(args.frequency) <= 0:
-                print("ERROR: --frequency must be positive or 'auto'")
-                sys.exit(1)
-        except ValueError:
-            print(f"ERROR: Invalid --frequency value '{args.frequency}'. Must be a number or 'auto'")
+            MotecLog.validate_frequency(args.frequency)
+        except ValueError as exc:
+            print(f"ERROR: Invalid --frequency: {exc}; or use 'auto'")
             sys.exit(1)
 
     if not math.isfinite(args.min_lap_sec) or args.min_lap_sec <= 0:
@@ -364,15 +367,29 @@ def _unsupported_batch_skips(candidates, wanted):
     return skips
 
 
+_batch_worker_sources: frozenset[str] = frozenset()
+_batch_worker_file_ids: frozenset[tuple[int, int]] = frozenset()
+
+
+def _initialize_batch_worker(protected_sources, protected_file_ids):
+    """Send the immutable input indexes once per worker, not once per task."""
+    global _batch_worker_sources, _batch_worker_file_ids
+    _batch_worker_sources = protected_sources
+    _batch_worker_file_ids = protected_file_ids
+
+
 def _batch_single_file_task(task):
     """Run one batch conversion and return its structured result."""
     index, fpath, file_args, detected = task
+    if not hasattr(file_args, "_protected_sources"):
+        file_args._protected_sources = _batch_worker_sources
+        file_args._protected_file_ids = _batch_worker_file_ids
     result = convert_request(ConversionRequest.from_namespace(file_args))
     return index, fpath, detected, result
 
 
 def _batch_output_override(fpath, detected, output_dir):
-    """Resolve the per-file batch output base (without extension).
+    """Resolve the per-file batch output filename (including ``.ld``).
 
     With ``--output-dir`` every output (``.ld``/``.ldx``, ACTI ``_gps``
     stems, ``--direction-suffix`` ``_cw``/``_ccw`` names, auxiliary
@@ -387,11 +404,11 @@ def _batch_output_override(fpath, detected, output_dir):
         stem = os.path.splitext(os.path.basename(fpath))[0]
         if detected == "ACTI":
             stem += "_gps"
-        return os.path.join(output_dir, stem)
+        return os.path.join(output_dir, stem + ".ld")
     if detected == "ACTI":
         # ACTI input is already a .ld file: suffix outputs instead of
         # refusing to replace the input on every file.
-        return os.path.splitext(fpath)[0] + "_gps"
+        return os.path.splitext(fpath)[0] + "_gps.ld"
     return None
 
 
@@ -462,6 +479,399 @@ def _batch_collect_files(dir_path, wanted, recursive, exclude_dirs=()):
     return (candidates, files)
 
 
+def _batch_filter_generated(args, candidates, files):  # noqa: C901 - bounded evidence checks share scan caches
+    """Exclude source-linked exports, not arbitrary ``_export``/``_gps`` inputs.
+
+    Naming alone is ambiguous: require a live source, a valid LD/LDX pair and
+    matching export-format evidence. Aliases and unresolved source/output cycles
+    stay inputs. All indexes/caches are local to this scan, before protection is
+    built, and no files are removed.
+    """
+    import struct
+    import tempfile
+    import xml.etree.ElementTree as ET
+    from collections import Counter, defaultdict
+
+    import numpy as np
+
+    from ._vendor.ldparser import ldChan, ldHead
+    from .conversion import (
+        _build_motec_log,
+        _maybe_backfill_accelerator_pos,
+        _preprocess_channels,
+        _resolve_motec_frequency,
+    )
+    from .exporters import csv_export, dlap_export, vbo_export
+    from .input_loading import load_log_data
+    from .parsers.dlap_parser import _open_inner_zip
+
+    def key(path):
+        return os.path.normcase(os.path.abspath(path))
+
+    inputs = {key(path): path for path in files}
+    identities = {path: _file_identity(path) for path in files}
+    counts = Counter(identity for identity in identities.values() if identity is not None)
+    linked = set()
+    for path in files:
+        try:
+            identity = identities[path]
+            if (identity is None or os.path.islink(path) or os.stat(path).st_nlink > 1
+                    or counts[identity] > 1):
+                linked.add(key(path))
+        except OSError:
+            linked.add(key(path))
+
+    ld_cache = {}
+    pair_cache = {}
+
+    def read_ld(path):
+        normalized = key(path)
+        if normalized not in ld_cache:
+            channels = {}
+            try:
+                size = os.path.getsize(path)
+                with open(path, "rb") as stream:
+                    header = ldHead.fromfile(stream)
+                pointer = header.meta_ptr
+                seen = set()
+                while pointer:
+                    if pointer in seen or not 0 < pointer <= size - MotecLog.CHANNEL_HEADER_SIZE:
+                        raise ValueError("invalid LD channel chain")
+                    seen.add(pointer)
+                    channel = ldChan.fromfile(path, pointer)
+                    if (channel.name in channels or channel.dtype is None or channel.data_len < 1
+                            or channel.freq < 1 or channel.scale == 0 or channel.data_ptr < 0
+                            or channel.data_ptr + channel.data_len * np.dtype(channel.dtype).itemsize > size):
+                        raise ValueError("invalid LD channel")
+                    channels[channel.name] = channel
+                    pointer = channel.next_meta_ptr
+                ld_cache[normalized] = (header, channels) if channels else None
+            except (OSError, ValueError, TypeError, struct.error, OverflowError):
+                ld_cache[normalized] = None
+        return ld_cache[normalized]
+
+    def companion_pair(base):
+        normalized = key(base)
+        if normalized not in pair_cache:
+            valid = None
+            try:
+                # Linked companions are not evidence of a generated destination.
+                if any(os.path.islink(base + ext) or os.stat(base + ext).st_nlink > 1
+                       for ext in (".ld", ".ldx")):
+                    raise ValueError("linked companion")
+                with open(base + ".ldx", encoding="utf-8-sig") as stream:
+                    xml = stream.read(1_048_577)
+                if len(xml) > 1_048_576 or "<!DOCTYPE" in xml.upper() or "<!ENTITY" in xml.upper():
+                    raise ValueError("unsupported LDX declaration or size")
+                root = ET.fromstring(xml)  # noqa: S314 - bounded text, DTD/entities rejected above
+                parsed = read_ld(base + ".ld")
+                if (root.tag == "LDXFile" and root.get("Version") == "1.6"
+                        and parsed is not None and parsed[0].meta_ptr == MotecLog.HEADER_PTR):
+                    valid = parsed[1]
+            except (OSError, ValueError, ET.ParseError):
+                pass
+            pair_cache[normalized] = valid
+        return pair_cache[normalized]
+
+    source_cache = {}
+    export_cache = {}
+    loaded_channels = []  # Values are large; retain only metadata across sources.
+
+    def source_log(source, base, session, stint):
+        """Replay the source clock once, then verify the complete companion LD."""
+        cache_key = (key(source), key(base), session, stint)
+        if cache_key not in source_cache:
+            source_cache[cache_key] = None
+            parsed = read_ld(base + ".ld")
+            if parsed is None:
+                return None
+            header, channels = parsed
+            rates = {channel.freq for channel in channels.values()}
+            if len(rates) != 1:
+                return None
+            rate = rates.pop()
+            planned = argparse.Namespace(**vars(args))
+            planned.log = source
+            active_type = (auto_detect_log_type(source) if args.log_type == "AUTO"
+                           else args.log_type)
+            data_log, _ = load_log_data(
+                planned, active_type, str(stint) if stint is not None else args.stint,
+                session if session is not None else (args.session if str(args.session).lower() != "all" else None),
+            )
+            _maybe_backfill_accelerator_pos(data_log)
+            if _resolve_motec_frequency(data_log, args.frequency) != rate:
+                return None
+            _preprocess_channels(args, data_log, frequency=rate)
+            # Building the LD also resolves the canonical venue metadata used
+            # by the auxiliary session JSON (notably DLAP trackTitle).
+            _build_motec_log(planned, data_log, frequency=rate)
+            if data_log.channels.keys() != channels.keys():
+                return None
+            if data_log.datetime is not None and (
+                    data_log.datetime.replace(tzinfo=None, microsecond=0) != header.datetime):
+                return None
+            for name, channel in channels.items():
+                loaded_channels.append(channel)
+                original = data_log.channels[name]
+                dtype = np.float32 if original.data_type is float else np.int32
+                if (channel.freq != rate or channel.unit != original.units
+                        or channel.data_len != len(original.values)
+                        or not np.array_equal(channel.data, original.values.astype(dtype), equal_nan=True)):
+                    return None
+            source_cache[cache_key] = data_log
+        return source_cache[cache_key]
+
+    def same_export(path, extension, data_log, source, base, session, stint):
+        cache_key = (key(source), key(base), session, stint, extension)
+        if cache_key not in export_cache:
+            export_cache[cache_key] = None
+            with tempfile.TemporaryDirectory(prefix="ttc-batch-evidence-") as folder:
+                expected = os.path.join(folder, "expected" + extension)
+                if extension == ".csv":
+                    written = csv_export.write_csv(
+                        data_log, expected, wallclock=args.csv_wallclock,
+                    )
+                elif extension == ".vbo":
+                    columns = (vbo_export.parse_vbo_columns(args.vbo_columns)
+                               if args.vbo_columns else None)
+                    written = vbo_export.write_vbo(data_log, expected, columns=columns)
+                else:
+                    written = dlap_export.write_dlap(data_log, expected)
+                if not written:
+                    return False
+                if extension == ".dlap":
+                    with _open_inner_zip(expected) as archive:
+                        export_cache[cache_key] = {
+                            name: archive.read(name) for name in archive.namelist()
+                        }
+                else:
+                    with open(expected, "rb") as stream:
+                        export_cache[cache_key] = stream.read()
+        expected = export_cache[cache_key]
+        if expected is None:
+            return False
+        if extension != ".dlap":
+            if os.path.getsize(path) != len(expected):
+                return False
+            with open(path, "rb") as stream:
+                return stream.read() == expected
+        with zipfile.ZipFile(path) as outer:
+            names = outer.namelist()
+            group_ids = {name.removesuffix(".json") for name in expected if name.endswith(".json")}
+            if (len(names) != 1 or len(group_ids) != 1
+                    or names[0] != next(iter(group_ids)) + ".group"
+                    or outer.getinfo(names[0]).file_size > sum(map(len, expected.values())) * 4 + 65536):
+                return False
+        with _open_inner_zip(path) as inner:
+            if set(inner.namelist()) != set(expected) or len(inner.namelist()) != len(expected):
+                return False
+            return all(inner.getinfo(name).file_size == len(data)
+                       and inner.read(name) == data for name, data in expected.items())
+
+    def matches_export(path, base, source, session, stint):
+        extension = os.path.splitext(path)[1].lower()
+        try:
+            # Nonregular entries (such as FIFOs) are not ownership evidence.
+            # Leave them to conversion's file check without opening them here.
+            if not os.path.isfile(path):
+                return False
+            if extension == ".csv":
+                # Necessary, never sufficient: write_csv always starts with this
+                # unquoted time column. Reject other CSV dialects before expensive
+                # source replay; a plausible header still needs full verification.
+                prefix = b"Wall Time (s)," if args.csv_wallclock else b"Time (s),"
+                with open(path, "rb") as stream:
+                    if stream.read(len(prefix)) != prefix:
+                        return False
+            channels = companion_pair(base)
+            if channels is None:
+                return False
+            # A distinct pair for *_export files makes them independent inputs.
+            own_base = os.path.splitext(path)[0]
+            if key(own_base) != key(base) and companion_pair(own_base) is not None:
+                return False
+            data_log = source_log(source, base, session, stint)
+            if data_log is None:
+                return False
+            if extension in (".csv", ".vbo", ".dlap"):
+                # Converter provenance or one matching row does not identify the
+                # source: compare every projected value and the full clock, including
+                # absolute dates when present, against a replay of this source.
+                return same_export(path, extension, data_log, source, base, session, stint)
+            if extension == ".ld":
+                # Only the ACTI GPS-name fanout reaches this branch. The replay
+                # above compares every channel/sample, not just starting coords.
+                return args.log_type in ("AUTO", "ACTI") and source.lower().endswith(".ld")
+        except Exception:
+            # Ownership is never inferred from an unreadable or unreplayable input.
+            return False
+        return False
+
+    parents = defaultdict(set)
+    for source in files:
+        try:
+            target_sets = _batch_output_sets(
+                args, source, getattr(args, "output_dir", None),
+                str(args.session).lower() == "all", all_auxiliary=True,
+            )
+        except Exception:
+            # An unreadable/ambiguous source cannot claim other inputs.
+            target_sets = []
+        for target_set, session, stint in target_sets:
+            base = os.path.splitext(target_set[0])[0]
+            for target in target_set:
+                normalized = key(target)
+                if (normalized in inputs and normalized != key(source)
+                        and normalized not in linked
+                        and matches_export(inputs[normalized], base, source, session, stint)):
+                    parents[normalized].add(key(source))
+        # Replay/expected exports are reusable among this source's auxiliaries,
+        # but retaining them for every source scales RAM with the whole batch.
+        source_cache.clear()
+        export_cache.clear()
+        for channel in loaded_channels:
+            channel._data = None
+        loaded_channels.clear()
+    # Do not guess the winner when two plausible inputs could generate each other.
+    sources = inputs.keys() - parents.keys()
+    generated = {path for path, origins in parents.items() if origins & sources}
+    return ([path for path in candidates if key(path) not in generated],
+            [path for path in files if key(path) not in generated])
+
+
+def _batch_output_sets(args, path, output_dir, expand_backups, *, all_auxiliary=False):
+    """Share actual output naming, RCZ fanout and direction variants across scans."""
+    file_args = argparse.Namespace(**vars(args))
+    file_args.log = path
+    file_args._batch_mode = True
+    if all_auxiliary:
+        file_args.csv = file_args.vbo = file_args.dlap = True
+    if file_args.log_type == "AUTO":
+        file_args.log_type = auto_detect_log_type(path)
+    base = _batch_output_override(path, file_args.log_type, output_dir)
+    bases = [(base, None, None)]
+    if path.lower().endswith(".rcz") and args.log_type in ("AUTO", "RCZ"):
+        sessions = getattr(file_args, "_rcz_sessions", None)
+        if sessions is None:
+            sessions = discover_rcz_sessions(path)
+        if sessions:
+            if not expand_backups:
+                return []
+            folder = output_dir or os.path.splitext(path)[0] + "_sessions"
+            bases = [
+                (os.path.join(folder, session.session_id
+                              + (f"_stint{stint}" if len(session.stints) > 1 else "") + ".ld"),
+                 session.session_id, stint)
+                for session in sessions for stint in session.stints
+            ]
+        else:
+            stints = get_rcz_stints(path)
+            if len(stints) > 1:
+                stem = os.path.splitext(base or path)[0]
+                bases = [(f"{stem}_stint{stint}.ld", None, stint) for stint in stints]
+    target_sets = []
+    for output_base, session, stint in bases:
+        ld, _, targets = _output_paths(file_args, output_base)
+        variants = _direction_suffix_candidate_sets(
+            file_args, output_base, ld, targets, active_type=file_args.log_type,
+        ) or []
+        target_sets.extend((targets, session, stint) for targets in [targets, *variants])
+    return target_sets
+
+
+def _batch_output_groups(tasks, output_dir, expand_backups):
+    """Connect tasks sharing any possible target; keep original order in each group."""
+    parent = list(range(len(tasks)))
+
+    def root(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    owner = {}
+    for i, (_, path, file_args, _) in enumerate(tasks):
+        try:
+            target_sets = _batch_output_sets(file_args, path, output_dir, expand_backups)
+            keys = {os.path.normcase(os.path.realpath(target))
+                    for targets, _, _ in target_sets for target in targets}
+        except Exception:
+            # Unknown write set: preserve serial order and let conversion diagnose it.
+            return None
+        for key in keys:
+            # realpath expands existing DOS aliases but cannot predict aliases
+            # allocated by another conversion (even in a missing parent folder).
+            if os.name == "nt" and "~" in key and re.search(r"~[0-9]+(?:\.[^\\/]+)?(?:[\\/]|$)", key):
+                return None
+            other = owner.setdefault(key, i)
+            if other != i:
+                parent[root(other)] = root(i)
+
+    groups = {}
+    for i, task in enumerate(tasks):
+        groups.setdefault(root(i), []).append(task)
+    return list(groups.values())
+
+
+def _batch_scheduled_results(args, tasks, jobs, expand_backups):
+    """Run the head of each independent queue; unlock its successor on completion."""
+    import concurrent.futures
+
+    if not tasks:
+        return
+    groups = _batch_output_groups(tasks, args.output_dir, expand_backups)
+    if groups is None:
+        print("Unknown output names; using serial conversion to preserve overwrite rules.")
+    elif len(groups) < len(tasks):
+        print("Overlapping output names detected; using serial conversion within each conflict group.")
+    if groups is None or len(groups) == 1:
+        for task in tasks:
+            yield _batch_single_file_task(task)
+        return
+
+    jobs = min(jobs, len(groups))
+    if os.name == "nt":
+        jobs = min(jobs, 61)  # Documented ProcessPoolExecutor limit on Windows.
+    print(f"Batch parallel mode: {len(tasks)} files with {jobs} workers")
+    with concurrent.futures.ProcessPoolExecutor(
+        max_workers=jobs, initializer=_initialize_batch_worker,
+        initargs=(args._protected_sources, args._protected_file_ids),
+    ) as pool:
+        pending = {}
+
+        def submit_next(queue):
+            task = next(queue, None)
+            if task is None:
+                return
+            # Workers receive these immutable indexes once via their initializer.
+            del task[2]._protected_sources
+            del task[2]._protected_file_ids
+            try:
+                future = pool.submit(_batch_single_file_task, task)
+            except concurrent.futures.BrokenExecutor as exc:
+                # A worker may have died before this successor could be submitted.
+                future = concurrent.futures.Future()
+                future.set_exception(exc)
+            pending[future] = (task, queue)
+
+        for group in groups:
+            submit_next(iter(group))
+        while pending:
+            done, _ = concurrent.futures.wait(pending, return_when=concurrent.futures.FIRST_COMPLETED)
+            for future in done:
+                task, queue = pending.pop(future)
+                try:
+                    record = future.result()
+                except Exception as exc:
+                    index, fpath, _, detected = task
+                    record = (index, fpath, detected, ConversionResult(
+                        status="failed",
+                        error={"code": type(exc).__name__.upper(), "stage": "batch.worker", "message": str(exc)},
+                    ))
+                yield record
+                submit_next(queue)
+
+
 def _batch_prepare_file(args, fpath, expand_backups, output_dir, skipped, failed):
     """Build per-file batch args and detect its type.
 
@@ -497,6 +907,9 @@ def _batch_prepare_file(args, fpath, expand_backups, output_dir, skipped, failed
         # Stash for the worker: single zip open per file (see _convert_single_input).
         file_args._rcz_sessions = backup_sessions
         if backup_sessions:
+            # A backup expands to multiple session/stint filenames, not the
+            # single-file override computed above. Keep output_dir instead.
+            file_args.output = None
             if not expand_backups:
                 skipped.append((fpath, "backup archive (use --session all)"))
                 return (
@@ -559,7 +972,13 @@ def _batch_convert(args):
                                       getattr(args, "exclude_dir", None))
     if gathered is None:
         return 1
-    candidates, files = gathered
+    candidates, files = _batch_filter_generated(args, *gathered)
+    if not files:
+        print("ERROR: No original convertible logs remain after generated-export filtering")
+        return 1
+    # Travel with each picklable worker request, including recursive fanout.
+    args._protected_sources = frozenset(os.path.normcase(os.path.realpath(path)) for path in files)
+    args._protected_file_ids = frozenset(identity for path in files if (identity := _file_identity(path)) is not None)
 
     expand_backups = args.session is not None and str(args.session).lower() == "all"
     output_dir = getattr(args, "output_dir", None)
@@ -588,8 +1007,6 @@ def _batch_convert(args):
             _batch_report_result(index, len(files), fpath, detected, result)
             _batch_record_result(fpath, result, converted, skipped, failed)
     else:
-        import concurrent.futures
-
         tasks = []
         for index, fpath in enumerate(files, 1):
             prepared = _batch_prepare_file(args, fpath, expand_backups, output_dir, skipped, failed)
@@ -603,30 +1020,9 @@ def _batch_convert(args):
                 continue
             tasks.append((index, fpath, file_args, detected))
 
-        print(f"Batch parallel mode: {len(tasks)} files with {jobs} workers")
-        with concurrent.futures.ProcessPoolExecutor(max_workers=jobs) as pool:
-            future_map = {
-                pool.submit(_batch_single_file_task, task): task[0]
-                for task in tasks
-            }
-            for future in concurrent.futures.as_completed(future_map):
-                try:
-                    index, fpath, detected, result = future.result()
-                except Exception as exc:
-                    task_index = future_map[future]
-                    fpath = files[task_index - 1]
-                    detected = args.log_type
-                    result = ConversionResult(
-                        status="failed",
-                        error={
-                            "code": type(exc).__name__.upper(),
-                            "stage": "batch.worker",
-                            "message": str(exc),
-                        },
-                    )
-                    index = task_index
-                _batch_report_result(index, len(files), fpath, detected, result)
-                _batch_record_result(fpath, result, converted, skipped, failed)
+        for index, fpath, detected, result in _batch_scheduled_results(args, tasks, jobs, expand_backups):
+            _batch_report_result(index, len(files), fpath, detected, result)
+            _batch_record_result(fpath, result, converted, skipped, failed)
 
     print("=" * 80)
     print(

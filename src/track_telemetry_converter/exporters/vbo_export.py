@@ -178,6 +178,8 @@ def _utc_origin(data_log):
         ).replace(tzinfo=None)
     dt_utc = getattr(data_log, "datetime_utc", None)
     if dt_utc is not None:
+        if dt_utc.tzinfo is not None:
+            return dt_utc.astimezone(datetime.timezone.utc)
         return dt_utc
     return None
 
@@ -243,10 +245,8 @@ def write_vbo(data_log, vbo_filename, columns=None):
         date_line = "File created on {} @ {}".format(
             origin.strftime("%d/%m/%Y"), origin.strftime("%H:%M"),
         )
-        day_start = origin.replace(hour=0, minute=0, second=0, microsecond=0)
     else:
         date_line = "File created by TrackTelemetryConverter"
-        day_start = None
 
     with open(vbo_filename, "w", encoding="utf-8", newline="") as f:
         f.write(date_line + "\n\n[header]\n")
@@ -259,11 +259,13 @@ def write_vbo(data_log, vbo_filename, columns=None):
         f.write("\n[column names]\n")
         f.write(" ".join([*_CORE_COLUMNS, *(c for c, _, _, _ in extras)]) + "\n\n[data]\n")
         for i, t in enumerate(grid):
-            if day_start is not None:
-                tod = (day_start + datetime.timedelta(seconds=float(t))).time()
+            if origin is not None:
+                tod = (origin + datetime.timedelta(seconds=float(t))).time()
                 tod_s = tod.hour * 3600.0 + tod.minute * 60.0 + tod.second + tod.microsecond / 1e6
             else:
                 tod_s = float(t) % 86400.0
+            # Round before splitting fields so 59.9996 carries into the next minute/day.
+            tod_s = round(tod_s, 3) % 86400.0
             hh = int(tod_s // 3600)
             mm = int((tod_s % 3600) // 60)
             ss = tod_s % 60

@@ -16,6 +16,28 @@ from track_telemetry_converter.parsers.xrk_parser import (
 )
 
 
+def test_xrk_lap_selection_preserves_order_boundaries_and_empty_channels():
+    from track_telemetry_converter.lap_view import ChannelView
+
+    log = DataLog()
+    times = np.array([3, 1, 2, 2, np.nan, 4, 0], dtype=float)
+    values = np.arange(len(times), dtype=float)
+    log.add_channel("Ground Speed", "km/h", float, 2)
+    log.channels["Ground Speed"].set_samples(times, values)
+    log.add_channel("Empty", "", float, 0)
+    log.raw_channels["raw"] = ChannelView(
+        "raw", "km/h", times, values, None, {}, timestamps_monotonic=False,
+    )
+    laps = {"laps": [{"lap_num": 1, "start_time": 1, "end_time": 3}]}
+    xrk_parser._filter_xrk_lap(log, laps, "1")
+    for channel in (log.channels["Ground Speed"], log.raw_channels["raw"]):
+        np.testing.assert_array_equal(channel.timestamps, [3, 1, 2, 2])
+        np.testing.assert_array_equal(channel.values, [0, 1, 2, 3])
+    assert log.channels["Empty"].values.size == 0
+    np.testing.assert_array_equal(times, [3, 1, 2, 2, np.nan, 4, 0])
+    np.testing.assert_array_equal(values, np.arange(7))
+
+
 def test_xrk_smoke():
     _import_or_skip("libxrk")
 

@@ -84,7 +84,9 @@ def test_racechrono_resample_and_math():
     log = DataLog()
     log.from_racechrono_log(_read_lines("racechrono_sample.csv"))
     log.resample(20)
-    assert log.duration() > 0
+    # This 34 ms fixture is shorter than one 20 Hz period.
+    assert log.duration() == 0
+    assert all(len(channel.timestamps) == 1 for channel in log.channels.values())
     log.calculate_math_channels()
 
 

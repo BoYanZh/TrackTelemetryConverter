@@ -3,11 +3,14 @@
 import json
 import math
 import os
+import shutil
+import subprocess
+import sys
 import xml.etree.ElementTree as ET
 
 import numpy as np
 import pytest
-from conftest import _run_cli_in_process
+from conftest import EXAMPLES, ROOT, _run_cli_in_process, _write_minimal_rcz
 
 from track_telemetry_converter.log import DataLog
 from track_telemetry_converter.motec import MotecLog
@@ -234,12 +237,12 @@ def test_batch_output_dir_acti_writes_single_gps_name(tmp_path):
     assert sorted(os.listdir(str(out_dir))) == expected
 
 
-def test_direction_suffix_rerun_skips_before_parse(tmp_path):
-    """A --direction-suffix rerun skips on existing outputs without parsing.
+def test_direction_suffix_rerun_resolves_direction_before_skipping(tmp_path):
+    """One existing direction cannot prove the target before reading telemetry.
 
-    Direction is content-derived, so a complete _cw/_ccw set from a previous
-    run means the file was already converted: the rerun must report skips
-    and never reach the parse stage (no "Parsed" lines, outputs untouched).
+    It may belong to another source or opposite direction. Resolve the actual
+    target, then skip without modifying outputs; never trade correctness for the
+    old skip-before-parse shortcut on ambiguous bidirectional ACTI inputs.
     """
     src_dir = tmp_path / "src"
     out_dir = tmp_path / "out"
@@ -259,7 +262,7 @@ def test_direction_suffix_rerun_skips_before_parse(tmp_path):
     rerun = _run_cli_in_process(args)
     assert rerun.returncode == 0, rerun.stdout + rerun.stderr
     assert "2 skipped" in rerun.stdout
-    assert "Parsed" not in rerun.stdout
+    assert "Parsed" in rerun.stdout
     assert {p: os.path.getmtime(str(out_dir / p)) for p in os.listdir(str(out_dir))} == mtimes
 
 
@@ -380,3 +383,127 @@ def test_venue_is_bidirectional_matches_nothing_shipped():
     assert not _venue_is_bidirectional("CA-9 S")
     assert not _venue_is_bidirectional("")
     assert not _venue_is_bidirectional(None)
+
+
+@pytest.mark.parametrize("jobs", [1, 2])
+@pytest.mark.parametrize("extension", ["csv", "rcz"])
+def test_direction_flag_does_not_skip_plain_input_beside_converted_cw_name(tmp_path, jobs, extension):
+    """A neighbour's plain output is not this non-ACTI input's directional output."""
+    for stem in ("session", "session_cw"):
+        path = tmp_path / f"{stem}.{extension}"
+        if extension == "csv":
+            shutil.copyfile(os.path.join(EXAMPLES, "aim_solo_sample.csv"), path)
+        else:
+            _write_minimal_rcz(str(path))
+    first = subprocess.run(
+        [sys.executable, "-m", "track_telemetry_converter", str(tmp_path / f"session_cw.{extension}"), "AUTO"],
+        capture_output=True, text=True, cwd=ROOT, timeout=30,
+    )
+    assert first.returncode == 0, first.stdout + first.stderr
+    previous = (tmp_path / "session_cw.ld").read_bytes()
+    command = [
+        sys.executable, "-m", "track_telemetry_converter", str(tmp_path), "AUTO",
+        "--direction-suffix", "--jobs", str(jobs),
+    ]
+    result = subprocess.run(command, capture_output=True, text=True, cwd=ROOT, timeout=30)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (tmp_path / "session.ld").is_file(), result.stdout + result.stderr
+    assert (tmp_path / "session.ldx").is_file()
+    assert (tmp_path / "session_cw.ld").read_bytes() == previous
+    assert "1 converted" in result.stdout and "1 skipped" in result.stdout
+    if jobs == 2:
+        assert "using serial conversion" not in result.stdout.lower(), result.stdout
+        assert "Batch parallel mode: 2 files with 2 workers" in result.stdout
+    rerun = subprocess.run(command, capture_output=True, text=True, cwd=ROOT, timeout=30)
+    assert rerun.returncode == 0, rerun.stdout + rerun.stderr
+    assert "0 converted, 2 skipped, 0 failed" in rerun.stdout
+    assert "Parsed" not in rerun.stdout
+
+
+@pytest.mark.parametrize("existing", ["cw", "plain"])
+def test_acti_direction_unknown_does_not_skip_for_other_possible_destination(tmp_path, existing):
+    source = tmp_path / "src"
+    output = tmp_path / "out"
+    source.mkdir()
+    output.mkdir()
+    _write_synthetic_ld(str(source / "run.ld"), clockwise=False)
+    anchor = _write_anchor(str(tmp_path / "anchors.json"))
+    stem = "run_gps_cw" if existing == "cw" else "run_gps"
+    previous = [output / f"{stem}.{extension}" for extension in ("ld", "ldx")]
+    for path in previous:
+        path.write_bytes(b"unrelated existing output")
+    result = _run_cli_in_process([
+        str(source), "ACTI", "--track", "test_loop", "--anchor", anchor,
+        "--output-dir", str(output), "--direction-suffix",
+    ])
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (output / "run_gps_ccw.ld").is_file(), result.stdout
+    assert (output / "run_gps_ccw.ldx").is_file()
+    assert all(path.read_bytes() == b"unrelated existing output" for path in previous)
+
+
+def test_single_direction_acti_ignores_unrelated_suffixed_outputs(tmp_path):
+    source = tmp_path / "src"
+    output = tmp_path / "out"
+    source.mkdir()
+    output.mkdir()
+    _write_synthetic_ld(str(source / "run.ld"))
+    anchor = _write_anchor(str(tmp_path / "anchors.json"), bidirectional=False)
+    for extension in ("ld", "ldx"):
+        (output / f"run_gps_ccw.{extension}").write_bytes(b"unrelated")
+    args = [
+        str(source), "ACTI", "--track", "test_loop", "--anchor", anchor,
+        "--output-dir", str(output), "--direction-suffix",
+    ]
+    result = _run_cli_in_process(args)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (output / "run_gps.ld").is_file(), result.stdout
+    rerun = _run_cli_in_process(args)
+    assert rerun.returncode == 0, rerun.stdout + rerun.stderr
+    assert "1 skipped" in rerun.stdout
+    assert "Parsed" not in rerun.stdout
+
+
+def test_acti_explicit_output_does_not_preflight_unused_direction_name(tmp_path):
+    source = tmp_path / "run.ld"
+    _write_synthetic_ld(str(source))
+    anchor = _write_anchor(str(tmp_path / "anchors.json"))
+    for extension in ("ld", "ldx"):
+        (tmp_path / f"explicit_cw.{extension}").write_bytes(b"unrelated")
+    result = _run_cli_in_process([
+        str(source), "ACTI", "--track", "test_loop", "--anchor", anchor,
+        "--output", str(tmp_path / "explicit.ld"), "--direction-suffix",
+    ])
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (tmp_path / "explicit.ld").is_file(), result.stdout
+
+
+def test_bidirectional_acti_skips_before_parse_only_when_every_destination_is_blocked(tmp_path):
+    source = tmp_path / "src"
+    output = tmp_path / "out"
+    source.mkdir()
+    output.mkdir()
+    _write_synthetic_ld(str(source / "run.ld"))
+    anchor = _write_anchor(str(tmp_path / "anchors.json"))
+    previous = []
+    for suffix in ("", "_cw", "_ccw"):
+        for extension in ("ld", "ldx"):
+            path = output / f"run_gps{suffix}.{extension}"
+            path.write_bytes(b"existing")
+            previous.append(path)
+    args = [
+        str(source), "ACTI", "--track", "test_loop", "--anchor", anchor,
+        "--output-dir", str(output), "--direction-suffix",
+    ]
+    result = _run_cli_in_process(args)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "1 skipped" in result.stdout
+    assert "Parsed" not in result.stdout
+    assert all(path.read_bytes() == b"existing" for path in previous)
+    forced = _run_cli_in_process([*args, "--force"])
+    assert forced.returncode == 0, forced.stdout + forced.stderr
+    assert "1 converted" in forced.stdout
+    assert "Parsed" in forced.stdout
+    assert (output / "run_gps_ccw.ld").read_bytes() != b"existing"
+    assert (output / "run_gps_cw.ld").read_bytes() == b"existing"
+    assert (output / "run_gps.ld").read_bytes() == b"existing"

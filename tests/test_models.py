@@ -60,6 +60,30 @@ def test_message_assignment_and_empty_batches_preserve_or_clear_storage():
     assert channel.timestamps.size == 0
 
 
+@pytest.mark.parametrize("frequency", [1, 5, 10, 20, 25, 50, 100])
+@pytest.mark.parametrize("count", [2, 3, 19, 101])
+def test_average_frequency_counts_intervals_not_samples(frequency, count):
+    channel = Channel("Speed", "km/h", float, 2)
+    channel.set_samples(7.0 + np.arange(count) / frequency, np.ones(count))
+    assert channel.avg_frequency() == pytest.approx(frequency)
+
+
+@pytest.mark.parametrize(
+    "timestamps",
+    [[], [0], [1, 1], [2, 1], [0, np.nan], [np.nan, 1], [0, np.inf], [-np.inf, 0]],
+)
+def test_average_frequency_is_zero_without_a_finite_positive_span(timestamps):
+    channel = Channel("Speed", "km/h", float, 2)
+    channel.set_samples(timestamps, np.ones(len(timestamps)))
+    assert channel.avg_frequency() == 0
+
+
+def test_average_frequency_uses_elapsed_span_for_irregular_samples():
+    channel = Channel("Speed", "km/h", float, 2)
+    channel.set_samples([0, 0.1, 0.4, 1], [10, 20, 30, 40])
+    assert channel.avg_frequency() == 3
+
+
 @pytest.mark.parametrize("name, expected", [("Speed", [10, 15, 20, 25]), ("Gear", [10, 10, 20, 20])])
 def test_resample_uses_linear_or_discrete_interpolation(name, expected):
     channel = Channel(name, "", float, 0)
@@ -69,8 +93,8 @@ def test_resample_uses_linear_or_discrete_interpolation(name, expected):
     np.testing.assert_array_equal(channel.values, expected)
 
 
-def test_resample_too_short_interval_preserves_original_samples():
+def test_resample_subperiod_clip_uses_one_sample_on_requested_grid():
     channel = Channel("Speed", "km/h", float, 2, [Message(0, 10), Message(0.01, 20)])
     channel.resample(0, 0.01, 10)
-    np.testing.assert_array_equal(channel.timestamps, [0, 0.01])
-    np.testing.assert_array_equal(channel.values, [10, 20])
+    np.testing.assert_array_equal(channel.timestamps, [0])
+    np.testing.assert_array_equal(channel.values, [10])

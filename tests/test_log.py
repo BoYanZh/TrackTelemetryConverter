@@ -63,6 +63,39 @@ def test_resample_frequency_forms_update_channel_metadata(frequency):
     assert "Channel: Ground Speed" in str(log)
 
 
+@pytest.mark.parametrize("frequency", [1, 5, 10, 20, 25, 50, 100])
+@pytest.mark.parametrize("count", [2, 3, 19, 101])
+def test_native_frequency_is_independent_of_clip_length(frequency, count):
+    log = DataLog()
+    log.add_channel("Ground Speed", "km/h", float, 2)
+    log.channels["Ground Speed"].set_samples(np.arange(count) / frequency, np.ones(count))
+    assert log.detect_native_frequency() == min(frequency, 50)
+
+
+@pytest.mark.parametrize("timestamps", [[], [0], [1, 1], [2, 1], [0, np.nan], [0, np.inf]])
+def test_native_frequency_skips_channels_without_usable_intervals(timestamps):
+    log = DataLog()
+    log.add_channel("Ground Speed", "km/h", float, 2)
+    log.channels["Ground Speed"].set_samples(timestamps, np.ones(len(timestamps)))
+    log.add_channel("GPS Latitude", "deg", float, 7)
+    log.channels["GPS Latitude"].set_samples([0, 0.05], [37, 37])
+    assert log.detect_native_frequency() == 20
+
+
+def test_native_frequency_preserves_device_rate_priority_and_fallback():
+    log = DataLog()
+    assert log.detect_native_frequency() == 25
+    log.add_channel("Unrecognized Sensor", "", float, 2)
+    log.channels["Unrecognized Sensor"].set_samples([0, 0.04], [1, 2])
+    assert log.detect_native_frequency() == 25
+    log.add_channel("Ground Speed", "km/h", float, 2)
+    log.channels["Ground Speed"].set_samples([0, 0.1], [1, 2])
+    assert log.detect_native_frequency() == 10
+    log.add_channel("device_update_rate", "Hz", float, 0)
+    log.channels["device_update_rate"].set_samples([0], [100])
+    assert log.detect_native_frequency() == 100
+
+
 def test_native_frequency_caps_fast_input_and_missing_lap_raises():
     log = DataLog()
     log.add_channel("Ground Speed", "km/h", float, 2)

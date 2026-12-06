@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import zipfile
-from dataclasses import asdict, dataclass, field, fields, replace
+from dataclasses import dataclass, field, fields, replace
 from typing import Any, Literal
 
 from .derived import ensure_gps_heading
@@ -12,7 +13,7 @@ from .diagnostics import build_diagnostic_report
 from .errors import TelemetryParseError
 from .input_loading import detect_input_type, load_log_data
 from .motec import MotecLog
-from .output import atomic_write_motec_pair, ensure_output_targets
+from .output import atomic_write_auxiliary, atomic_write_motec_pair, ensure_output_targets
 from .rcz_archive import discover_rcz_sessions, get_rcz_stints
 
 
@@ -98,22 +99,38 @@ def _direction_suffix_applies(active_type, data_log, explicit_venue=""):
     return _venue_is_bidirectional(venue)
 
 
-def _direction_suffix_candidate_sets(args, out_base, ld_filename, output_targets):
-    """Both _cw/_ccw output sets, or None when the suffix won't apply.
+def _direction_suffix_candidate_sets(args, out_base, ld_filename, output_targets, *, active_type):
+    """Possible directional names for parsers/profiles that can actually use them.
 
-    Mirrors ``_maybe_apply_direction_suffix`` naming (minus its guard/print
-    side effects) so the incremental path can skip before parsing: direction
-    is content-derived, so a complete previous set means this exact file was
-    already converted.
+    Profile configuration is cheap to inspect; direction still requires telemetry.
+    An existing candidate alone does not establish which destination will be used.
     """
-    if not getattr(args, "direction_suffix", False):
+    if not getattr(args, "direction_suffix", False) or active_type != "ACTI":
         return None
-    if out_base is None and getattr(args, "output", None) \
-            and not getattr(args, "_batch_mode", False):
+    if getattr(args, "output", None) and not getattr(args, "_batch_mode", False):
         return None  # explicit --output keeps the user filename (suffix ignored)
     stem, _ext = os.path.splitext(ld_filename)
     if stem.endswith("_cw") or stem.endswith("_ccw"):
         return None
+
+    from .input_loading import _load_anchor_file
+    from .parsers.acti_parser import (
+        THUNDERHILL_AUTO_EAST,
+        THUNDERHILL_AUTO_KEY,
+        THUNDERHILL_AUTO_WEST,
+        _merge_profiles,
+    )
+
+    try:
+        profiles = _merge_profiles(_load_anchor_file(getattr(args, "anchor", None)))
+        track = getattr(args, "track", None)
+        keys = (THUNDERHILL_AUTO_EAST, THUNDERHILL_AUTO_WEST) if track == THUNDERHILL_AUTO_KEY else (track,)
+        if not any(profiles.get(key, {}).get("bidirectional", False) for key in keys if key is not None):
+            return None
+    except (OSError, ValueError, TypeError, AttributeError):
+        # Leave malformed anchor diagnostics to the normal parser, and do not
+        # assume a plain destination while the configuration is unknown.
+        pass
     return [
         [
             (f"{stem}_{direction}" + target[len(stem):])
@@ -124,36 +141,20 @@ def _direction_suffix_candidate_sets(args, out_base, ld_filename, output_targets
     ]
 
 
-def _raise_if_direction_outputs_exist(args, out_base, ld_filename, output_targets):
-    """Skip-before-parse for --direction-suffix reruns.
+def _raise_if_direction_outputs_exist(args, output_targets, candidate_sets):
+    """Skip ambiguous ACTI inputs only when every possible destination is blocked.
 
-    The existing guard only sees the unsuffixed names, so reruns fully parse
-    every file just to discover the suffixed outputs already exist. When a
-    complete _cw or _ccw set from a previous run is present, raise the same
-    FileExistsError the post-parse guard would raise (the caller maps it to
-    a skip). The plain (unsuffixed) guard is deferred to post-parse when
-    --direction-suffix uses default naming, so directionless files (no GPS
-    heading: suffix never applies) re-parse every rerun. A complete
-    unsuffixed set means the file already converted exactly as a rerun
-    would. Caveat: the single transitional run that first ENABLES
-    --direction-suffix needs --force, otherwise files that only have
-    legacy unsuffixed outputs keep them instead of gaining _cw/_ccw twins.
+    Without reading telemetry the result can be plain (indeterminate heading),
+    cw or ccw. A complete opposite-direction set may belong to another source;
+    checking just one set, including plain legacy output, can silently lose work.
     """
     if getattr(args, "force", False):
         return
-    candidate_sets = _direction_suffix_candidate_sets(
-        args, out_base, ld_filename, output_targets,
-    )
-    if not candidate_sets:
-        return
-    for candidates in candidate_sets:
-        if candidates and all(os.path.exists(path) for path in candidates):
-            raise FileExistsError(
-                f"output already exists: {candidates[0]}; pass --force to replace it",
-            )
-    if output_targets and all(os.path.exists(path) for path in output_targets):
+    alternatives = [output_targets, *candidate_sets]
+    if all(candidates and all(os.path.exists(path) for path in candidates) for candidates in alternatives):
         raise FileExistsError(
-            f"output already exists: {output_targets[0]}; pass --force to replace it",
+            f"output already exists for every possible direction: {output_targets[0]}; "
+            "pass --force to replace it",
         )
 
 
@@ -206,6 +207,8 @@ def _maybe_apply_direction_suffix(args, data_log, ld_filename, ldx_filename,
         new_targets,
         force=getattr(args, "force", False),
         source_path=args.log,
+        protected_sources=getattr(args, "_protected_sources", ()),
+        protected_file_ids=getattr(args, "_protected_file_ids", ()),
     )
     emit(f"Detected track direction: {direction} "
           f"(heading winding {total:+.0f} deg); output -> {new_ld}")
@@ -349,7 +352,7 @@ def _resolve_venue_name(args, data_log, emit=lambda _message: None):
     return venue_name
 
 
-def _build_motec_log(args, data_log, direction=None, emit=lambda _message: None):
+def _build_motec_log(args, data_log, direction=None, emit=lambda _message: None, *, frequency=None):
     """Resolve venue/event/driver metadata and build the MoTeC log.
 
     ``direction`` ("cw"/"ccw"/None) appends " CW"/" CCW" to the venue only
@@ -394,7 +397,7 @@ def _build_motec_log(args, data_log, direction=None, emit=lambda _message: None)
     motec_log.short_comment = args.short_comment if args.short_comment else meta.get("short_comment", "")
 
     motec_log.initialize()
-    motec_log.add_all_channels(data_log)
+    motec_log.add_all_channels(data_log, frequency=frequency)
     return motec_log
 
 
@@ -500,6 +503,8 @@ def _write_all_outputs(args, motec_log, data_log, ld_filename, ldx_filename, out
         output_targets,
         force=getattr(args, "force", False),
         source_path=args.log,
+        protected_sources=getattr(args, "_protected_sources", ()),
+        protected_file_ids=getattr(args, "_protected_file_ids", ()),
     )
     try:
         atomic_write_motec_pair(motec_log, data_log, ld_filename, ldx_filename)
@@ -513,32 +518,34 @@ def _write_all_outputs(args, motec_log, data_log, ld_filename, ldx_filename, out
 
     if args.gpx:
         gpx_filename = os.path.splitext(ld_filename)[0] + ".gpx"
-        if motec_log.write_gpx(gpx_filename, data_log):
+        if atomic_write_auxiliary(motec_log.write_gpx, gpx_filename, data_log):
             written_paths.append(gpx_filename)
             emit(f"Saved .gpx track file: {gpx_filename}")
 
     if args.kml:
         kml_filename = os.path.splitext(ld_filename)[0] + ".kml"
-        if motec_log.write_kml(kml_filename, data_log):
+        if atomic_write_auxiliary(motec_log.write_kml, kml_filename, data_log):
             written_paths.append(kml_filename)
             emit(f"Saved .kml Google Earth file: {kml_filename}")
 
     if args.csv:
         csv_filename = _csv_output_path(ld_filename, args.log)
-        if motec_log.write_csv(csv_filename, data_log, wallclock=getattr(args, "csv_wallclock", False)):
+        if atomic_write_auxiliary(
+            motec_log.write_csv, csv_filename, data_log, wallclock=getattr(args, "csv_wallclock", False),
+        ):
             written_paths.append(csv_filename)
             emit(f"Saved .csv data file: {csv_filename}")
 
     if getattr(args, "vbo", False):
         vbo_filename = _vbo_output_path(ld_filename, args.log)
         columns = getattr(args, "vbo_columns_parsed", None)
-        if motec_log.write_vbo(vbo_filename, data_log, columns):
+        if atomic_write_auxiliary(motec_log.write_vbo, vbo_filename, data_log, columns):
             written_paths.append(vbo_filename)
             emit(f"Saved .vbo track file: {vbo_filename}")
 
     if getattr(args, "dlap", False):
         dlap_filename = _dlap_output_path(ld_filename, args.log)
-        if motec_log.write_dlap(dlap_filename, data_log):
+        if atomic_write_auxiliary(motec_log.write_dlap, dlap_filename, data_log):
             written_paths.append(dlap_filename)
             emit(f"Saved .dlap track file: {dlap_filename}")
 
@@ -584,6 +591,9 @@ class ConversionOptions:
     dlap: bool = False
     output_dir: str | None = None
     batch_mode: bool = False
+    # Canonical keys computed once by the batch coordinator, never user paths.
+    _protected_sources: frozenset[str] = frozenset()
+    _protected_file_ids: frozenset[tuple[int, int]] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -619,7 +629,9 @@ class ConversionResult:
 
 
 def _namespace(request: ConversionRequest) -> argparse.Namespace:
-    values = asdict(request.options)
+    # Options contain immutable values. A deep asdict copy would duplicate the
+    # entire protected batch set for every conversion (quadratic batch work).
+    values = {item.name: getattr(request.options, item.name) for item in fields(ConversionOptions)}
     batch_mode = values.pop("batch_mode", False)
     values.update(log=request.source, log_type=request.log_type)
     args = argparse.Namespace(**values)
@@ -638,6 +650,38 @@ def _failure(exc: Exception, messages: list[str]) -> ConversionResult:
     )
 
 
+def _resolve_motec_frequency(data_log, frequency) -> int:
+    """Choose a representable LD clock before allocating the sample grid."""
+    start, end = data_log.start(), data_log.end()
+    if not math.isfinite(start) or not math.isfinite(end) or end <= start:
+        raise ValueError("MoTeC conversion requires a finite positive-duration sample clock")
+    if frequency is None or str(frequency).lower() == "auto":
+        detected = data_log.detect_native_frequency()
+        if not math.isfinite(detected) or detected <= 0:
+            raise ValueError("Cannot select a MoTeC frequency from the native sample clock")
+        return min(MotecLog.MAX_FREQUENCY, max(1, round(detected)))
+    return MotecLog.validate_frequency(frequency)
+
+
+def _preprocess_channels(args, data_log, *, frequency, check_dlap=False, emit=lambda _message: None):
+    """Share in-memory preparation with ownership replay, without output I/O."""
+    resample_freq = data_log.resample(frequency, mask_interp_gaps=args.mask_interp_gaps)
+    emit(f"Resampled channels at {resample_freq:.1f} Hz...")
+    if check_dlap:
+        for name in ("GPS Latitude", "GPS Longitude"):
+            channel = data_log.channels.get(name)
+            if channel is None or len(channel.timestamps) < 2:
+                raise ValueError("DLAP export requires at least two resampled GPS samples; increase frequency")
+    if ensure_gps_heading(data_log):
+        emit("Derived GPS Heading from positions (log records none)...")
+    emit(f"Calculating math channels (g-source: {args.g_source})...")
+    data_log.calculate_math_channels(
+        g_source=args.g_source,
+        gear_ratio_thresholds=args.gear_ratio_thresholds,
+        gearbox=args.gearbox,
+    )
+
+
 def _convert_one(
     request: ConversionRequest,
     *,
@@ -649,6 +693,10 @@ def _convert_one(
     emit = messages.append
     args = _namespace(request)
     try:
+        frequency = (
+            None if str(args.frequency).lower() == "auto"
+            else MotecLog.validate_frequency(args.frequency)
+        )
         stint_arg = stint_override if stint_override is not None else args.stint
         out_base = output_override if output_override is not None else args.output
         target_session = session_override if session_override is not None else args.session
@@ -674,7 +722,7 @@ def _convert_one(
                 base_name, _ = os.path.splitext(base_output)
                 results = []
                 for st in stints:
-                    st_out = f"{base_name}_stint{st}"
+                    st_out = f"{base_name}_stint{st}.ld"
                     emit(f"\n=== Exporting Stint {st} -> {st_out} ===")
                     result = _convert_one(
                         request,
@@ -698,17 +746,19 @@ def _convert_one(
                 )
 
         ld_filename, ldx_filename, output_targets = _output_paths(args, out_base)
-        if not (getattr(args, "direction_suffix", False) and out_base is None):
+        direction_candidates = _direction_suffix_candidate_sets(
+            args, out_base, ld_filename, output_targets, active_type=active_type,
+        )
+        if direction_candidates:
+            _raise_if_direction_outputs_exist(args, output_targets, direction_candidates)
+        else:
             ensure_output_targets(
                 output_targets,
                 force=getattr(args, "force", False),
                 source_path=args.log,
+                protected_sources=getattr(args, "_protected_sources", ()),
+                protected_file_ids=getattr(args, "_protected_file_ids", ()),
             )
-        if getattr(args, "direction_suffix", False):
-            # Skip-before-parse: a complete _cw/_ccw (or plain) set from a
-            # previous run means this exact file was already converted; the
-            # post-parse guard would only discover that after full parsing.
-            _raise_if_direction_outputs_exist(args, out_base, ld_filename, output_targets)
 
         data_log, parse_messages = load_log_data(args, active_type, stint_arg, target_session)
         messages.extend(parse_messages)
@@ -727,19 +777,8 @@ def _convert_one(
         for channel in data_log.channels.values():
             emit(f"\t{channel}")
 
-        resample_freq = data_log.resample(
-            args.frequency,
-            mask_interp_gaps=args.mask_interp_gaps,
-        )
-        emit(f"Resampled channels at {resample_freq:.1f} Hz...")
-        if ensure_gps_heading(data_log):
-            emit("Derived GPS Heading from positions (log records none)...")
-        emit(f"Calculating math channels (g-source: {args.g_source})...")
-        data_log.calculate_math_channels(
-            g_source=args.g_source,
-            gear_ratio_thresholds=args.gear_ratio_thresholds,
-            gearbox=args.gearbox,
-        )
+        frequency = _resolve_motec_frequency(data_log, frequency)
+        _preprocess_channels(args, data_log, frequency=frequency, check_dlap=args.dlap, emit=emit)
         emit("Converting to MoTeC log...")
 
         direction, total = None, 0.0
@@ -762,7 +801,9 @@ def _convert_one(
                         "keeping user value",
                     )
 
-        motec_log = _build_motec_log(args, data_log, direction=direction, emit=emit)
+        motec_log = _build_motec_log(
+            args, data_log, direction=direction, emit=emit, frequency=frequency,
+        )
         if getattr(args, "direction_suffix", False):
             ld_filename, ldx_filename, output_targets = _maybe_apply_direction_suffix(
                 args,
@@ -828,12 +869,16 @@ def _backup_all(request: ConversionRequest, sessions) -> ConversionResult:
             stem = session.session_id
             if len(session.stints) > 1:
                 stem += f"_stint{stint}"
-            output_base = os.path.join(output_dir, stem)
+            output_base = os.path.join(output_dir, stem + ".ld")
             _, _, targets = _output_paths(args, output_base)
             jobs.append((session.session_id, stint, output_base))
             all_targets.extend(targets)
     try:
-        ensure_output_targets(all_targets, force=options.force, source_path=request.source)
+        ensure_output_targets(
+            all_targets, force=options.force, source_path=request.source,
+            protected_sources=options._protected_sources,
+            protected_file_ids=options._protected_file_ids,
+        )
     except FileExistsError as exc:
         return ConversionResult(
             status="skipped",
@@ -932,7 +977,7 @@ def convert(request: ConversionRequest) -> ConversionResult:
                     ValueError("--output-dir is only valid with --session all"),
                     detection_messages,
                 )
-            output_base = options.output or f"{os.path.splitext(request.source)[0]}_{selected.session_id}"
+            output_base = options.output or f"{os.path.splitext(request.source)[0]}_{selected.session_id}.ld"
             request = replace(
                 request,
                 options=replace(options, output=output_base, session=selected.session_id),

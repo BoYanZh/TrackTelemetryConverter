@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import datetime
+import math
 import struct
 from typing import TYPE_CHECKING
 
@@ -37,6 +38,19 @@ class MotecLog:
     HEADER_PTR = 11336
 
     CHANNEL_HEADER_SIZE = struct.calcsize(ldChan.fmt)
+    MAX_FREQUENCY = 65535  # rec_freq is an unsigned 16-bit integer in ldChan.fmt.
+
+    @staticmethod
+    def validate_frequency(value) -> int:
+        """Validate an explicitly selected cadence before resampling or writing."""
+        message = "MoTeC frequency must be positive and a whole number from 1 to 65535 Hz"
+        try:
+            rate = float(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(message) from exc
+        if not math.isfinite(rate) or not rate.is_integer() or not 1 <= rate <= MotecLog.MAX_FREQUENCY:
+            raise ValueError(message)
+        return int(rate)
 
     ld_channels: list[ldChan]
 
@@ -72,9 +86,17 @@ class MotecLog:
         self.ld_header = ldHead(self.HEADER_PTR, self.HEADER_PTR, self.EVENT_PTR, ld_event, \
             self.driver, self.vehicle_id, self.venue_name, self.datetime, self.short_comment)
 
-    def add_channel(self, log_channel: Channel):
+    def add_channel(self, log_channel: Channel, *, frequency=None):
+        """Add samples, optionally with their already-selected resampling clock."""
         dtype = np.float32 if log_channel.data_type is float else np.int32
-        freq = int(round(log_channel.avg_frequency()))
+        # A singleton has no measured interval: conversion supplies its selected
+        # resampling clock explicitly, including for newly derived channels.
+        if frequency is None:
+            measured = log_channel.avg_frequency()
+            frequency = round(measured)
+            if not math.isclose(measured, frequency, rel_tol=1e-6, abs_tol=1e-6):
+                raise ValueError("MoTeC frequency must be integral; resample the channel before export")
+        freq = self.validate_frequency(frequency)
 
         ld_channel = ldChan(
             None,
@@ -96,9 +118,9 @@ class MotecLog:
         ld_channel._data = log_channel.values.astype(dtype)
         self.ld_channels.append(ld_channel)
 
-    def add_all_channels(self, data_log):
+    def add_all_channels(self, data_log, *, frequency=None):
         for channel in data_log.channels.values():
-            self.add_channel(channel)
+            self.add_channel(channel, frequency=frequency)
 
     def _finalize_pointers(self):
         n = len(self.ld_channels)

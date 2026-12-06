@@ -422,24 +422,36 @@ def _parse_xrk_laps(laps, global_t0_ms):
 
 
 def _filter_xrk_lap(data_log, laps_info, target_lap):
-    """Keep canonical and raw channel samples within the requested lap window."""
+    """Select samples and lap metadata without changing the native session clock."""
     if target_lap is None or str(target_lap).lower() == "all":
-        return
+        return laps_info
     try:
         lap_no = int(target_lap)
         lap_recs = [lap for lap in laps_info["laps"] if lap["lap_num"] == lap_no]
-        if lap_recs:
-            t_lo = lap_recs[0]["start_time"]
-            t_hi = lap_recs[0]["end_time"]
-            for name in list(data_log.channels):
-                ch = data_log.channels[name]
-                ch.messages = [m for m in ch.messages if t_lo <= m.timestamp <= t_hi]
-            for name, channel in list(data_log.raw_channels.items()):
-                data_log.raw_channels[name] = channel.between(t_lo, t_hi, include_end=True)
-        else:
-            print(f"WARNING: Lap '{target_lap}' not found in XRK file; keeping all laps")
     except (ValueError, IndexError):
+        lap_recs = []
+    if not lap_recs:
         print(f"WARNING: Lap '{target_lap}' not found in XRK file; keeping all laps")
+        return laps_info
+
+    selected = dict(lap_recs[0])
+    t_lo, t_hi = selected["start_time"], selected["end_time"]
+    duration = t_hi - t_lo
+    for ch in data_log.channels.values():
+        keep = (ch.timestamps >= t_lo) & (ch.timestamps <= t_hi)
+        ch.set_samples(ch.timestamps[keep], ch.values[keep])
+    for name, channel in list(data_log.raw_channels.items()):
+        data_log.raw_channels[name] = channel.between(t_lo, t_hi, include_end=True)
+    return {
+        "laps": [selected],
+        "total_laps": 1,
+        "fastest_lap": selected["lap_num"],
+        "fastest_time": duration,
+        "session_duration": duration,
+        "beacons": [
+            (time, name) for time, name in laps_info.get("beacons", []) if t_lo <= time <= t_hi
+        ],
+    }
 
 
 def parse_xrk_log(data_log, xrk_file_path, target_lap=None, *, raw_channels=None):
@@ -477,10 +489,8 @@ def parse_xrk_log(data_log, xrk_file_path, target_lap=None, *, raw_channels=None
     # ---- laps ----
     laps_info = _parse_xrk_laps(laps, global_t0_ms)
 
-    # lap filtering: keep channels within the requested lap window
-    _filter_xrk_lap(data_log, laps_info, target_lap)
-
-    data_log.laps_info = laps_info
+    # Keep metadata and samples on the same selected native-clock window.
+    data_log.laps_info = _filter_xrk_lap(data_log, laps_info, target_lap)
     yaw = data_log.metadata.get("channel_provenance", {}).get(CH_YAW_RATE)
     if yaw:
         data_log.metadata["yaw_rate_source"] = "xrk_recorded_" + yaw["raw_name"]

@@ -50,9 +50,10 @@ def _classify_beacon_markers(beacons):
 def _lap_beacons_from_info(laps_info, detected_lap_beacons):
     """Lap beacons, preferring source lap timing over GPS crossing detection."""
     lap_beacons = []
-    b_from_laps = laps_info.get("beacons", []) if laps_info else []
-    if b_from_laps:
-        return [(t, _clean_ascii(n)) for t, n in b_from_laps]
+    # An explicit empty list means source timing intentionally has no lap
+    # crossings (for example after export-window cropping). Do not recreate them.
+    if laps_info is not None and "beacons" in laps_info:
+        return [(t, _clean_ascii(n)) for t, n in laps_info["beacons"]]
     laps = laps_info.get("laps", []) if laps_info else []
     timed_laps = [
         lap
@@ -97,6 +98,36 @@ def _collect_section_markers(laps_info, split_beacons):
             continue
         deduped.append((t, name))
     return deduped
+
+
+def _timing_for_export(laps_info, beacons, start, end):
+    """Copy source timing onto the sampled LD window without changing native clocks.
+
+    LD samples start at zero, regardless of the source timestamps. Only interior
+    lap crossings split that window; markers at its edges would invent empty
+    laps. Sector markers may sit on an edge because they do not split laps.
+    Resolve fallback timing before cropping so removed markers stay removed.
+    """
+    detected_laps, detected_splits = _classify_beacon_markers(beacons)
+    lap_beacons = _lap_beacons_from_info(laps_info, detected_laps)
+    sections = _collect_section_markers(laps_info, detected_splits)
+    result = dict(laps_info or {})
+    result["beacons"] = sorted(
+        (float(time) - start, name) for time, name in lap_beacons if start < float(time) < end
+    )
+    result["sector_beacons"] = [
+        (float(time) - start, name) for time, name in sections if start <= float(time) <= end
+    ]
+    # These aliases are already merged into sector_beacons above.
+    result.pop("splits", None)
+    result.pop("sectors", None)
+    if "laps" in result:
+        result["laps"] = [dict(lap) for lap in result["laps"]]
+        for lap in result["laps"]:
+            for key in ("start_time", "end_time"):
+                if lap.get(key) is not None:
+                    lap[key] = float(lap[key]) - start
+    return result
 
 
 def write_ldx(motec_log, filename, laps_info=None, beacons=None):

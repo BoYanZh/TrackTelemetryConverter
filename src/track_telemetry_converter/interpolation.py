@@ -61,10 +61,18 @@ def _mask_interp_gaps(values, times_target, times_src, gap_threshold_ms=DEFAULT_
     gap_idx = np.where(gap_ms > gap_threshold_ms)[0]
     if len(gap_idx) == 0:
         return values
-    mask = np.zeros(len(values), dtype=bool)
-    for i in gap_idx:
-        t0, t1 = times_src[i], times_src[i + 1]
-        mask |= (times_target > t0) & (times_target < t1)
     values = np.array(values, dtype=np.float64, copy=True)
-    values[mask] = np.nan
+    if np.all(times_target[1:] >= times_target[:-1]):
+        # Resampled clocks are sorted. Locate just the missing intervals rather
+        # than scanning the entire output once per gap. Strict bounds preserve
+        # recorded endpoints, including repeated target timestamps.
+        starts = np.searchsorted(times_target, times_src[gap_idx], side="right")
+        ends = np.searchsorted(times_target, times_src[gap_idx + 1], side="left")
+        for start, end in zip(starts, ends, strict=True):
+            values[start:end] = np.nan
+    else:
+        # Keep the helper's existing semantics for irregular caller-owned clocks.
+        for i in gap_idx:
+            t0, t1 = times_src[i], times_src[i + 1]
+            values[(times_target > t0) & (times_target < t1)] = np.nan
     return values

@@ -276,26 +276,32 @@ def hold_last_valid(values, valid):
 
 
 def course_heading_from_gps(lat, lon):
-    """Course heading (deg, 0=N) from GPS positions.
+    """Course heading (deg, 0=N) within independent finite position runs.
 
-    Shared by the MoTeC LD parser and the post-resample ensure step: holds
-    the last moving heading across standstill / NaN samples.
+    Hold the last moving heading across standstill (back-fill an initial
+    standstill), but never across missing positions. Wholly stationary runs
+    retain the zero-heading fallback; isolated positions have no course.
     """
     lat = np.asarray(lat, dtype=float)
     lon = np.asarray(lon, dtype=float)
     finite = np.isfinite(lat) & np.isfinite(lon)
-    lat0 = float(np.median(lat[finite])) if np.any(finite) else 0.0
-    lon_med = float(np.median(lon[finite])) if np.any(finite) else 0.0
-    x = np.radians(lon - lon_med) * 6371000.0 * np.cos(np.radians(lat0))
-    y = np.radians(lat - np.median(lat[finite])) * 6371000.0 if np.any(finite) else np.zeros_like(lat)
-    dx = np.gradient(x)
-    dy = np.gradient(y)
-    step = np.hypot(dx, dy)
-    raw = np.degrees(np.arctan2(dx, dy)) % 360.0
-    moving = np.isfinite(step) & (step > 0.01)
-    if not np.any(moving):
-        return np.zeros_like(raw)
-    return np.round(hold_last_valid(raw, moving & np.isfinite(raw)), 3)
+    heading = np.full_like(lat, np.nan)
+    edges = np.flatnonzero(np.diff(np.concatenate(([False], finite, [False]))))
+    for start, end in edges.reshape(-1, 2):
+        if end - start < 2:
+            continue
+        lat_run, lon_run = lat[start:end], lon[start:end]
+        lat0 = float(np.median(lat_run))
+        lon0 = float(np.median(lon_run))
+        x = np.radians(lon_run - lon0) * 6371000.0 * np.cos(np.radians(lat0))
+        y = np.radians(lat_run - lat0) * 6371000.0
+        dx, dy = np.gradient(x), np.gradient(y)
+        moving = np.hypot(dx, dy) > 0.01
+        raw = np.degrees(np.arctan2(dx, dy)) % 360.0
+        heading[start:end] = (
+            np.round(hold_last_valid(raw, moving), 3) if np.any(moving) else 0.0
+        )
+    return heading
 
 
 def ensure_gps_heading(data_log):
@@ -333,8 +339,11 @@ def ensure_gps_heading(data_log):
 def derive_yaw_rate_from_gps_heading(data_log):
     """Derive positive-left yaw independently within finite heading runs.
 
-    Missing headings and singleton runs have no measurable derivative. Keep
-    them NaN; neither differentiation nor smoothing may bridge those gaps.
+    Missing headings/times and runs with fewer than two distinct times have
+    no measurable derivative. Keep them NaN; neither differentiation nor
+    smoothing may bridge those gaps or backward clock jumps. For adjacent
+    duplicate times, the last heading wins for derivation only, and the rate
+    is mapped back to every original row without changing recorded samples.
     """
     if CH_YAW_RATE in data_log.channels:
         return
@@ -344,21 +353,29 @@ def derive_yaw_rate_from_gps_heading(data_log):
     times = np.ascontiguousarray(gps_h_chan.timestamps, dtype=np.float64)
     headings = np.ascontiguousarray(gps_h_chan.values, dtype=np.float64)
     yaw_rate_val = np.full_like(headings, np.nan)
-    freq = gps_h_chan.avg_frequency()
+    # Keep the channel's smoothing cadence on supported clocks. An invalid
+    # clock has no global cadence, so use unsmoothed local derivatives instead.
+    freq = gps_h_chan.avg_frequency() if np.all(np.isfinite(times)) else 0.0
     w = max(1, int(0.2 * freq))
-    valid = np.isfinite(headings)
-    edges = np.flatnonzero(np.diff(np.concatenate(([False], valid, [False]))))
-    for start, end in edges.reshape(-1, 2):
-        if end - start < 2:
+    valid = np.isfinite(headings) & np.isfinite(times)
+    reset = times[1:] < times[:-1]
+    starts = np.flatnonzero(valid & np.concatenate(([True], ~valid[:-1] | reset)))
+    ends = np.flatnonzero(valid & np.concatenate((~valid[1:] | reset, [True]))) + 1
+    for start, end in zip(starts, ends, strict=True):
+        run_times = times[start:end]
+        # Last observation at a time wins. Do not unwrap discarded headings:
+        # a conflicting duplicate can otherwise introduce a spurious full turn.
+        last = np.flatnonzero(np.concatenate((run_times[1:] != run_times[:-1], [True])))
+        if len(last) < 2:
             continue
-        h_unwrapped = np.unwrap(np.radians(headings[start:end]))
+        h_unwrapped = np.unwrap(np.radians(headings[start:end][last]))
         h_deg = np.degrees(h_unwrapped)
         # GPS bearings increase clockwise, opposite to the chassis yaw sign.
-        rate = -np.gradient(h_deg, times[start:end])
+        rate = -np.gradient(h_deg, run_times[last])
         if len(rate) >= w and w > 1:
             padded = np.pad(rate, (w // 2, w - 1 - w // 2), mode="edge")
             rate = np.mean(np.lib.stride_tricks.sliding_window_view(padded, w), axis=1)[:len(rate)]
-        yaw_rate_val[start:end] = rate
+        yaw_rate_val[start:end] = np.repeat(rate, np.diff(np.concatenate(([-1], last))))
     spd_chan = data_log.channels.get(CH_GROUND_SPEED)
     if spd_chan and len(spd_chan.timestamps) == len(times):
         v_vals = np.ascontiguousarray(spd_chan.values, dtype=np.float64)

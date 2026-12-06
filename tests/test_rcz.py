@@ -645,10 +645,11 @@ def test_rcz_target_lap_rebases_time_and_lap_metadata():
         assert root.findall(".//Laps") == []
         fastest = {e.get("Id"): e.get("Value") for e in root.findall(".//Details/*")}
         assert fastest["Fastest Lap"] == "2"
-        assert [float(marker.get("Time", "0")) for marker in root.findall(".//Marker")] == [
-            0.0,
-            30_000_000.0,
-        ]
+        assert fastest["Fastest Time"] == "0:30.000"
+        assert fastest["Total Laps"] == "1"
+        # Source boundaries remain 0..30 s, but lie at/beyond the sampled
+        # export edges. Emitting them would create phantom extra laps.
+        assert root.findall(".//Marker") == []
 
 
 def test_rcz_min_lap_sec_controls_segment_filtering():

@@ -173,7 +173,7 @@ def _write_loopdata(data_log, grid, usertime, distance, get):
 
         row = [
             num(usertime[i], 3),
-            f"{t:.2f}",
+            f"{t - grid[0]:.2f}",
             num(speed[i], 3),
             num(acc[i], 3),
             num(alt[i], 1),
@@ -198,7 +198,7 @@ def _write_loopdata(data_log, grid, usertime, distance, get):
             "0.000",
             "0.000",
             f"{epoch0 + t:.2f}" if epoch0 else "0.00",
-            f"{t:.3f}",
+            f"{t - grid[0]:.3f}",
         ]
         lines.append(",".join(row))
     return "\n".join(lines) + "\n"
@@ -215,16 +215,16 @@ def _write_obd(grid, get):
     if not series:
         return None, []
     span = grid[-1] - grid[0]
-    hz = len(grid) / span if span > 0 else 0.0
+    hz = (len(grid) - 1) / span if span > 0 else 0.0
     lines = []
     for i, t in enumerate(grid):
         if not any(np.isfinite(series[pid][i]) for pid in series):
             continue
         values = [
-            f"{series[pid][i]:.4f}" if np.isfinite(series[pid][i]) else ""
+            f"{series[pid][i]:.4f}" if pid in series and np.isfinite(series[pid][i]) else ""
             for pid in _OBD_PID_ORDER
         ]
-        lines.append(",".join([f"{t:.3f}", f"{hz:.2f}", *values]))
+        lines.append(",".join([f"{t - grid[0]:.3f}", f"{hz:.2f}", *values]))
     if not lines:
         return None, []
     return "\n".join(lines) + "\n", list(_OBD_PID_ORDER)
