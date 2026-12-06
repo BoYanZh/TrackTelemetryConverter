@@ -323,6 +323,60 @@ def test_cli_keeps_loader_diagnostics_off_json_stdout(tmp_path, monkeypatch, cap
     assert "RCZ parser diagnostic" in captured.err
 
 
+def test_sync_validates_an_actual_rcz_and_its_converted_ld(tmp_path):
+    from conftest import _write_lapped_rcz
+
+    from track_telemetry_converter.conversion import ConversionOptions, ConversionRequest, convert
+
+    source = tmp_path / "drive.rcz"
+    _write_lapped_rcz(source, start_speed_mps=30.0)
+    ld = tmp_path / "drive.ld"
+    result = convert(ConversionRequest(str(source), "RCZ", ConversionOptions(output=str(ld), frequency="10")))
+    assert result.status == "success", result.error
+    video = tmp_path / "segment.mp4"
+    video.touch()  # Sync binds a path; it need not decode video frames.
+    report = video_sync.export_motec_sync(ld, VideoAlignment(source, video, offset=3.5))
+    assert report["data_time_us"] == pytest.approx(3_500_000)
+    assert report["sample_errors"]["Ground Speed"] < 0.1
+    assert report["sample_errors"]["GPS Latitude"] < 1e-5
+    point = ET.parse(ld.with_suffix(".ldx")).find("Videos/View/Source/SyncPoints/SyncPoint")
+    assert point is not None and float(point.attrib["DataTime"]) == pytest.approx(3_500_000)
+
+
+@pytest.mark.parametrize(
+    ("xml", "error"),
+    [
+        ("<LDXFile", "cannot read LDX"),
+        ("<Other/>", "expected a MoTeC LDXFile"),
+        ("<LDXFile><Videos/><Videos/></LDXFile>", "multiple Videos sections"),
+        ('<LDXFile><Videos><View Name="Cam"/><View Name="Cam"/></Videos></LDXFile>', "multiple views named"),
+        ('<LDXFile><Videos><View><Source FileName="segment.mp4"/><Source FileName="segment.mp4"/></View></Videos></LDXFile>', "ambiguous views"),
+    ],
+)
+def test_rejects_unreadable_or_ambiguous_sidecar_without_overwriting(tmp_path, monkeypatch, xml, error):
+    files = _fixture(tmp_path, monkeypatch)
+    files["ldx"].write_text(xml, encoding="utf-8")
+    with pytest.raises(VideoSyncError, match=error):
+        video_sync.export_motec_sync(files["ld"], files["alignment"], view_name="Cam")
+    assert files["ldx"].read_text(encoding="utf-8") == xml
+    assert not list(tmp_path.glob("*.bak*"))
+
+
+def test_resync_updates_only_the_existing_video_and_preserves_both_backups(tmp_path, monkeypatch):
+    files = _fixture(tmp_path, monkeypatch)
+    video_sync.export_motec_sync(files["ld"], files["alignment"], view_name="Camera View 2")
+    first_version = files["ldx"].read_bytes()
+    updated = replace(files["alignment"], video_start=files["alignment"].video_start + 1.0)
+    report = video_sync.export_motec_sync(files["ld"], updated)
+    assert report["changed"]
+    assert Path(report["backup"]).read_bytes() == first_version
+    assert (tmp_path / "session.ldx.bak").read_bytes() == files["original_xml"]
+    views = ET.parse(files["ldx"]).findall("Videos/View")
+    assert len(views) == 2
+    points = views[1].findall("Source/SyncPoints/SyncPoint")
+    assert len(points) == 1 and float(points[0].attrib["DataTime"]) == pytest.approx(-456_920_000)
+
+
 def test_rejects_running_time_that_drifts_from_declared_native_rate(monkeypatch):
     from track_telemetry_converter._vendor.ldparser import ldData
 
