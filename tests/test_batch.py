@@ -4,6 +4,7 @@ import os
 import shutil
 import tempfile
 import zipfile
+from pathlib import Path
 
 import pytest
 from conftest import EXAMPLES, _run_cli_in_process, _write_backup_rcz, _write_minimal_rcz
@@ -113,6 +114,60 @@ def test_batch_exclude_dir_skips_ignored_subtree():
         assert os.path.isfile(os.path.join(tmp_dir, "a.ld"))
         assert not os.path.exists(os.path.join(ignored, "b.ld"))
         assert "ignore" not in result.stdout
+
+
+@pytest.mark.parametrize("relative_path", [False, True])
+def test_batch_recursive_scan_never_enters_excluded_dirs(tmp_path, monkeypatch, relative_path):
+    from track_telemetry_converter.cli import _batch_collect_files
+
+    root = tmp_path / "Archive"  # The scan root matches the name exclusion.
+    event = root / "event"
+    by_name = event / root.name
+    by_path = event / "Practice"
+    sibling = event / "Practice-old"
+    same_name_elsewhere = root / by_path.name
+    for directory in (by_name, by_path, sibling, same_name_elsewhere):
+        directory.mkdir(parents=True)
+        (directory / "lap.csv").touch()
+    (root / "root.csv").touch()
+    (by_path / "notes.txt").touch()
+
+    monkeypatch.chdir(tmp_path)  # Relative exclusions resolve from cwd, not the scan root.
+    path_arg = by_path.relative_to(tmp_path).as_posix() if relative_path else os.path.normcase(str(by_path))
+    exclusions = [os.path.normcase(root.name), path_arg]
+    visited = set()
+    real_scandir = os.scandir
+
+    def record_scandir(path):
+        visited.add(Path(path))
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", record_scandir)
+    gathered = _batch_collect_files(str(root), (".csv",), True, exclusions)
+
+    assert visited == {root, event, sibling, same_name_elsewhere}
+    expected = sorted(str(p) for p in (root / "root.csv", sibling / "lap.csv", same_name_elsewhere / "lap.csv"))
+    assert gathered is not None
+    candidates, files = gathered
+    assert sorted(candidates) == files == expected
+
+
+@pytest.mark.parametrize("recursive", [False, True])
+def test_batch_explicit_root_exclusion_still_scans_root(tmp_path, recursive):
+    from track_telemetry_converter.cli import _batch_collect_files
+
+    (tmp_path / "root.csv").touch()
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    (sub / "lap.csv").touch()
+
+    gathered = _batch_collect_files(str(tmp_path), (".csv",), recursive, [str(tmp_path)])
+
+    assert gathered is not None
+    expected = [str(tmp_path / "root.csv")]
+    if recursive:
+        expected.append(str(sub / "lap.csv"))
+    assert gathered[1] == expected
 
 
 def test_auto_whitelist_matches_shared_constant():

@@ -7,8 +7,8 @@ from typing import overload
 
 import numpy as np
 
-from .channels import DISCRETE_CHANNELS
-from .interpolation import _interp_zoh, _mask_interp_gaps
+from .channels import CH_GPS_HEADING, DISCRETE_CHANNELS
+from .interpolation import _interp_heading, _interp_zoh, _mask_interp_gaps
 
 
 class Message:
@@ -159,7 +159,8 @@ class Channel:
         if self.name in DISCRETE_CHANNELS:
             new_v = _interp_zoh(new_t, src_t, src_v)
         else:
-            new_v = np.interp(new_t, src_t, src_v)
+            interp = _interp_heading if self.name == CH_GPS_HEADING else np.interp
+            new_v = interp(new_t, src_t, src_v)
             if mask_interp_gaps:
                 new_v = _mask_interp_gaps(new_v, new_t, src_t)
 

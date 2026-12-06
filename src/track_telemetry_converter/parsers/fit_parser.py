@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import datetime
 
-from ..models import Message
+from ._sample_buffer import buffer_channel_samples
 
 # Garmin FIT stores angles as semicircles; 2^31 = 180 degrees
 _SEMICIRCLE = 2 ** 31
@@ -132,7 +132,7 @@ def _collect_fit_records(fit):
     return sorted(records_by_time.items(), key=lambda item: item[0])
 
 
-def _append_fit_record_row(data_log, t_rel, fields):
+def _append_fit_record_row(data_log, append, t_rel, fields):
     """Append one merged record row to channels (enhanced variants win)."""
     # prefer enhanced_* variants over legacy fields
     if "enhanced_speed" in fields:
@@ -150,8 +150,8 @@ def _append_fit_record_row(data_log, t_rel, fields):
             continue
         if ch_name not in data_log.channels:
             data_log.add_channel(ch_name, unit, float, dec)
-        v = conv(val) if conv else float(val)
-        data_log.channels[ch_name].messages.append(Message(t_rel, v))
+        v = float(conv(val) if conv else val)
+        append(data_log.channels[ch_name], t_rel, v)
 
 
 def _parse_fit_channels(data_log, fit):
@@ -159,9 +159,10 @@ def _parse_fit_channels(data_log, fit):
     records = _collect_fit_records(fit)
     t0 = records[0][0] if records else None
 
-    for ts, fields in records:
-        t_rel = (ts - t0).total_seconds()
-        _append_fit_record_row(data_log, t_rel, dict(fields))
+    with buffer_channel_samples() as append:
+        for ts, fields in records:
+            t_rel = (ts - t0).total_seconds()
+            _append_fit_record_row(data_log, append, t_rel, fields)
     return t0
 
 
@@ -237,9 +238,9 @@ def _filter_fit_lap(data_log, laps_info, target_lap):
         if lap_recs:
             t_lo = lap_recs[0]["start_time"]
             t_hi = lap_recs[0]["end_time"]
-            for name in list(data_log.channels):
-                ch = data_log.channels[name]
-                ch.messages = [m for m in ch.messages if t_lo <= m.timestamp <= t_hi]
+            for ch in data_log.channels.values():
+                keep = (ch.timestamps >= t_lo) & (ch.timestamps <= t_hi)
+                ch.set_samples(ch.timestamps[keep], ch.values[keep])
         else:
             print(f"WARNING: Lap '{target_lap}' not found in .fit file; keeping all laps")
     except (ValueError, IndexError):

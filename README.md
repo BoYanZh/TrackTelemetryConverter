@@ -165,7 +165,12 @@ so mixed inputs convert in one run. `.ld` files are skipped in directory mode
 explicit ACTI batch); convert a real-world `.ld` with single-file
 `MOTEC_LD` or single-file `AUTO`. Outputs are written next to each input and
 existing outputs are skipped unless `--force` is given. Add `--recursive` to
-include subdirectories. RaceChrono backup archives are skipped with a notice
+include subdirectories. Use `--exclude-dir ignore` to avoid entering any
+subdirectory named `ignore`, or `--exclude-dir data/practice` to skip just that
+directory. Relative paths resolve from the working directory. The option is
+repeatable; excluded files do not count as skips.
+
+RaceChrono backup archives are skipped with a notice
 unless `--session all` is passed, in which case each archive expands under its
 own `<backup>_sessions/` directory. `--output`, `--session ID`, `--stint`, and
 `--lap` cannot be combined with directory mode.
@@ -220,8 +225,10 @@ or depend on its private state format.
 - `.ld` and `.ldx` are staged, parsed back, and committed as a pair.
 - `--force` is required to replace existing generated files.
 - `--g-source {auto,sensor,calc}` selects hardware or GPS-derived G channels.
-- `--mask-interp-gaps` leaves long sampling gaps as `NaN` instead of bridging
-  them.
+- GPS heading follows the shorter arc during resampling (359° to 1° passes
+  through north, not south). With `--mask-interp-gaps`, continuous channels
+  leave sampling gaps longer than one second as `NaN`. Yaw rate derived from
+  a recorded heading resumes after the gap without using pre-gap samples.
 - Venue falls back to GPS-area detection when filename/metadata name no
   known track (e.g. AiM free text like "new track 01"); an explicit
   `--venue_name` is never overridden.

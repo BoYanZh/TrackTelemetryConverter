@@ -7,6 +7,28 @@ import numpy as np
 DEFAULT_GAP_THRESHOLD_MS: float = 1000.0
 
 
+def _interp_heading(times_target, times_src, values_src):
+    """Interpolate GPS bearings along the shortest angular path, in degrees.
+
+    Keep ordinary spans, exact source samples and endpoint holds identical to
+    linear interpolation. Only the interiors of wrap-crossing spans need a
+    correction. This also avoids propagating NaNs through an unwrapped array.
+    """
+    values = np.interp(times_target, times_src, values_src)
+    delta = np.diff(values_src)
+    wraps = np.isfinite(delta) & (np.abs(delta) > 180.0)
+    if not np.any(wraps):
+        return values
+    left = np.searchsorted(times_src, times_target, side="right") - 1
+    left = np.clip(left, 0, len(times_src) - 2)
+    crossing = wraps[left] & (times_target > times_src[left]) & (times_target < times_src[left + 1])
+    idx = left[crossing]
+    fraction = (times_target[crossing] - times_src[idx]) / (times_src[idx + 1] - times_src[idx])
+    shortest_delta = (delta[idx] + 180.0) % 360.0 - 180.0
+    values[crossing] = (values_src[idx] + fraction * shortest_delta) % 360.0
+    return values
+
+
 def _interp_zoh(times_target, times_src, values_src):
     idx = np.searchsorted(times_src, times_target, side="right") - 1
     idx = np.clip(idx, 0, len(values_src) - 1)

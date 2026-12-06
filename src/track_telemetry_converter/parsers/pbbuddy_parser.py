@@ -14,7 +14,7 @@ from ..channels import (
     CH_GROUND_SPEED,
     CH_LAP_NUMBER,
 )
-from ..models import Message
+from ._sample_buffer import buffer_channel_samples
 
 
 def _split_csv_line(line):
@@ -119,20 +119,23 @@ def _build_channel_index(data_log, headers, units):
 
 def _parse_data_rows(data_log, log_lines, start_idx, headers, chan_indices):
     """Append samples for data rows, skipping comments and bad values."""
-    for line in log_lines[start_idx:]:
-        line_s = line.strip()
-        if not line_s or line_s.startswith("//") or line_s.startswith("#"):
-            continue
-        parts = line_s.split(",")
-        if len(parts) >= len(headers):
+    with buffer_channel_samples() as append:
+        for line in log_lines[start_idx:]:
+            line_s = line.strip()
+            if not line_s or line_s.startswith("//") or line_s.startswith("#"):
+                continue
+            parts = line_s.split(",")
+            if len(parts) < len(headers):
+                continue
             try:
                 t = float(parts[0])
                 for idx, (orig_name, out_name) in chan_indices.items():
                     val = float(parts[idx])
                     if orig_name == "GPS Speed":
                         val = val * 3.6  # m/s -> km/h
-                    data_log.channels[out_name].messages.append(Message(t, val))
+                    append(data_log.channels[out_name], t, val)
             except ValueError:
+                # Earlier columns of this row already contributed valid samples.
                 continue
 
 

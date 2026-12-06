@@ -331,27 +331,40 @@ def ensure_gps_heading(data_log):
 
 
 def derive_yaw_rate_from_gps_heading(data_log):
+    """Derive positive-left yaw independently within finite heading runs.
+
+    Missing headings and singleton runs have no measurable derivative. Keep
+    them NaN; neither differentiation nor smoothing may bridge those gaps.
+    """
     if CH_YAW_RATE in data_log.channels:
         return
     gps_h_chan = data_log.channels.get(CH_GPS_HEADING)
-    if not gps_h_chan or len(gps_h_chan.timestamps) < 2:
+    if not gps_h_chan or len(gps_h_chan.timestamps) == 0:
         return
     times = np.ascontiguousarray(gps_h_chan.timestamps, dtype=np.float64)
     headings = np.ascontiguousarray(gps_h_chan.values, dtype=np.float64)
-    h_unwrapped = np.unwrap(np.radians(headings))
-    h_deg = np.degrees(h_unwrapped)
-    yaw_rate_val = -np.gradient(h_deg, times)
+    yaw_rate_val = np.full_like(headings, np.nan)
     freq = gps_h_chan.avg_frequency()
     w = max(1, int(0.2 * freq))
-    if len(yaw_rate_val) >= w and w > 1:
-        padded = np.pad(yaw_rate_val, (w // 2, w - 1 - w // 2), mode="edge")
-        yaw_rate_val = np.mean(np.lib.stride_tricks.sliding_window_view(padded, w), axis=1)[:len(yaw_rate_val)]
+    valid = np.isfinite(headings)
+    edges = np.flatnonzero(np.diff(np.concatenate(([False], valid, [False]))))
+    for start, end in edges.reshape(-1, 2):
+        if end - start < 2:
+            continue
+        h_unwrapped = np.unwrap(np.radians(headings[start:end]))
+        h_deg = np.degrees(h_unwrapped)
+        # GPS bearings increase clockwise, opposite to the chassis yaw sign.
+        rate = -np.gradient(h_deg, times[start:end])
+        if len(rate) >= w and w > 1:
+            padded = np.pad(rate, (w // 2, w - 1 - w // 2), mode="edge")
+            rate = np.mean(np.lib.stride_tricks.sliding_window_view(padded, w), axis=1)[:len(rate)]
+        yaw_rate_val[start:end] = rate
     spd_chan = data_log.channels.get(CH_GROUND_SPEED)
     if spd_chan and len(spd_chan.timestamps) == len(times):
         v_vals = np.ascontiguousarray(spd_chan.values, dtype=np.float64)
         if spd_chan.units == "mph":
             v_vals = v_vals * 1.60934
-        yaw_rate_val[v_vals < 5.0] = 0.0
+        yaw_rate_val[(v_vals < 5.0) & np.isfinite(yaw_rate_val)] = 0.0
     yaw_rate_val = np.clip(yaw_rate_val, -150.0, 150.0)
     data_log.add_channel(CH_YAW_RATE, "deg/s", float, 2)
     data_log.channels[CH_YAW_RATE].set_samples(times.copy(), yaw_rate_val)

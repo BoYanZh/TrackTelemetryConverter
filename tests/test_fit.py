@@ -95,10 +95,10 @@ def test_fit_event_fallback_laps_and_record_skips(monkeypatch):
             _NoFieldsMsg(),
             _FakeFitMsg({}),
             _FakeFitMsg({"speed": 5.0}),
+            _record(1.0, speed=8.0, heart_rate=140),
             _record(0.0, enhanced_speed=10.0, speed=9.0, cadence=80,
-                    fractional_cadence=0.5),
-            _record(1.0, enhanced_speed=11.0),
-            _record(1.0, heart_rate=150),
+                    fractional_cadence=0.5, position_lat=2**30),
+            _record(1.0, enhanced_speed=11.0, heart_rate=150),
         ],
         "event": [
             _FakeFitMsg({"event": "lap", "event_type": "start",
@@ -111,9 +111,18 @@ def test_fit_event_fallback_laps_and_record_skips(monkeypatch):
     })
     log = DataLog()
     log.from_fit_log("stub.fit")
-    assert list(log.channels["Ground Speed"].values) == [36.0, 39.6]
-    assert list(log.channels["Cadence"].values) == [80.5]
-    assert list(log.channels["Heart Rate"].values) == [150.0]
+    expected = {
+        "GPS Latitude": ("deg", 7, [0], [90]),
+        "Ground Speed": ("km/h", 2, [0, 1], [36, 39.6]),
+        "Cadence": ("rpm", 0, [0], [80.5]),
+        "Heart Rate": ("bpm", 0, [1], [150]),
+    }
+    assert list(log.channels) == list(expected)
+    for name, (unit, decimals, timestamps, values) in expected.items():
+        ch = log.channels[name]
+        assert (ch.name, ch.units, ch.decimals, ch.data_type) == (name, unit, decimals, float)
+        np.testing.assert_array_equal(ch.timestamps, timestamps)
+        np.testing.assert_array_equal(ch.values, values)
     assert log.laps_info["total_laps"] == 1
     assert log.laps_info["laps"][0]["duration"] == 30.0
     assert len(log.laps_info["beacons"]) == 2
@@ -123,6 +132,7 @@ def test_fit_lap_message_skips_and_target_lap(monkeypatch, capsys):
     _import_or_skip("fitparse")
     base = datetime.datetime(2026, 1, 1)
     records = [_record(float(i), enhanced_speed=10.0 + i) for i in range(6)]
+    records.append(_record(5.0, heart_rate=135))  # channel has no samples in lap 2
     laps = [
         _FakeFitMsg({}),
         _FakeFitMsg({"start_time": base,
@@ -137,7 +147,10 @@ def test_fit_lap_message_skips_and_target_lap(monkeypatch, capsys):
     log = DataLog()
     log.from_fit_log("stub.fit", target_lap="2")
     assert log.laps_info["total_laps"] == 2
-    assert log.duration() <= 3.1
+    np.testing.assert_array_equal(log.channels["Ground Speed"].timestamps, [0, 1, 2])
+    np.testing.assert_array_equal(log.channels["Ground Speed"].values, np.array([10, 11, 12]) * 3.6)
+    np.testing.assert_array_equal(log.channels["Heart Rate"].timestamps, [])
+    np.testing.assert_array_equal(log.channels["Heart Rate"].values, [])
     log_all = DataLog()
     log_all.from_fit_log("stub.fit", target_lap="99")
     assert "not found" in capsys.readouterr().out

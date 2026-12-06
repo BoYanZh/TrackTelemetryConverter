@@ -133,11 +133,10 @@ def build_parser():
                         choices=["CAN", "CSV", "ACCESSPORT", "RACECHRONO", "RCZ", "PBBUDDY", "TRACKADDICT", "TESLA", "VBO", "DLAP", "IBT", "XRK", "FIT", "ACTI", "MOTEC_LD", "AUTO"])
     parser.add_argument("--recursive", action="store_true",
                         help="Recurse into subdirectories in batch directory mode")
-    parser.add_argument("--exclude-dir", action="append", default=None, metavar="NAME",
-                        help="Skip subdirectories with this name during batch directory mode "
-                             "(repeatable; e.g. --exclude-dir ignore keeps data/ignore/ "
-                             "out of recursive AUTO scans; the scan root itself is "
-                             "always processed)")
+    parser.add_argument("--exclude-dir", action="append", default=None, metavar="NAME_OR_PATH",
+                        help="Do not enter subdirectories with this name (at any depth) or this path "
+                             "(relative to the working directory or absolute). Repeatable; the scan "
+                             "root itself is always processed.")
     parser.add_argument("--jobs", "-j", type=int, default=1,
                         help="Parallel workers for batch directory mode (default: 1 keeps serial order; "
                              "on Windows a good value is usually the CPU core count)")
@@ -423,38 +422,38 @@ def _batch_collect_files(dir_path, wanted, recursive, exclude_dirs=()):
     """Gather batch inputs; None (after printing an error) when empty.
 
     Returns ``(candidates, files)`` where ``candidates`` is every file
-    under the directory and ``files`` the sorted convertible subset.
-    Subdirectories whose name matches ``exclude_dirs`` are pruned first,
-    so quarantined files (e.g. under data/ignore/) never surface -- not
-    even as skips. The scan root itself is always processed.
+    under the included directories and ``files`` the sorted convertible subset.
+    Excluded names match subdirectories at any depth; explicit paths are
+    relative to the working directory unless absolute. Excluded directories
+    never surface, even as skips. The scan root itself is always processed.
     """
-    excluded_names = {os.path.normcase(name) for name in (exclude_dirs or ()) if os.path.sep not in name and "/" not in name}
-    excluded_paths = {
-        os.path.normcase(os.path.abspath(name)) + os.sep
-        for name in (exclude_dirs or ())
-        if os.path.sep in name or "/" in name
-    }
-
-    def _excluded(path):
-        rel = os.path.normcase(os.path.relpath(path, dir_path)).split(os.sep)
-        if any(part in excluded_names for part in rel[:-1]):
-            return True
-        abs_norm = os.path.normcase(os.path.abspath(path))
-        return any(abs_norm.startswith(prefix) for prefix in excluded_paths)
-
     if recursive:
-        candidates = [
-            os.path.join(root, name)
-            for root, _, names in os.walk(dir_path)
-            for name in names
-            if not _excluded(os.path.join(root, name))
-        ]
+        excluded_names = set()
+        excluded_paths = set()
+        for entry in exclude_dirs or ():
+            if os.sep in entry or "/" in entry:
+                excluded_paths.add(os.path.normcase(os.path.abspath(entry)))
+            else:
+                excluded_names.add(os.path.normcase(entry))
+
+        candidates = []
+        for root, dirnames, names in os.walk(dir_path, topdown=True):
+            if excluded_names:
+                dirnames[:] = [
+                    name for name in dirnames if os.path.normcase(name) not in excluded_names
+                ]
+            if excluded_paths:
+                abs_root = os.path.abspath(root)
+                dirnames[:] = [
+                    name for name in dirnames
+                    if os.path.normcase(os.path.join(abs_root, name)) not in excluded_paths
+                ]
+            candidates.extend(os.path.join(root, name) for name in names)
     else:
         candidates = [
             os.path.join(dir_path, name)
             for name in os.listdir(dir_path)
             if os.path.isfile(os.path.join(dir_path, name))
-            and not _excluded(os.path.join(dir_path, name))
         ]
     files = sorted(path for path in candidates if path.lower().endswith(wanted))
     if not files:

@@ -138,6 +138,32 @@ def test_malformed_rcz_returns_structured_failure_without_partial_output_or_sour
     assert _sha256(source) == before
 
 
+def test_exported_heading_and_yaw_cross_north_and_resume_after_dropout(tmp_path):
+    source = tmp_path / "turns.csv"
+    source.write_text(
+        "Time,GPS Latitude,GPS Longitude,GPS Speed,GPS Heading\n"
+        "sec,deg,deg,m/s,deg\n"
+        "0,39.0,-122,10,359\n"
+        "1,39.0001,-122,10,1\n"
+        "3,39.0003,-122,10,10\n"
+        "4,39.0004,-122,10,6\n",
+        encoding="ascii",
+    )
+    output = tmp_path / "turns.ld"
+    options = ConversionOptions(output=str(output), frequency="4", mask_interp_gaps=True)
+    result = convert(ConversionRequest(str(source), "PBBUDDY", options))
+    assert result.status == "success", result.error
+
+    channels = _read_channel_data(output)
+    _, heading = channels["GPS Heading"]
+    _, yaw = channels["Chassis Yaw Rate"]
+    # At 4 Hz the missing interval (1, 3) spans seven samples; the fixes at
+    # its endpoints remain valid. Clockwise heading change is negative yaw.
+    gap = [np.nan] * 7
+    np.testing.assert_allclose(heading, [359, 359.5, 0, 0.5, 1, *gap, 10, 9, 8, 7])
+    np.testing.assert_allclose(yaw, [-2] * 5 + gap + [4] * 4)
+
+
 def test_programmatic_and_cli_exports_match_ld_channels_and_ldx_markers(tmp_path):
     source = Path(EXAMPLES) / "racechrono_sample.csv"
     service_output = tmp_path / "service.ld"
