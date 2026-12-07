@@ -813,6 +813,39 @@ def _batch_output_groups(tasks, output_dir, expand_backups):
     return list(groups.values())
 
 
+def _batch_inline_hint(task, output_dir, expand_backups):
+    """Route likely cheap work, never substitute for conversion or its validation."""
+    _, path, file_args, detected = task
+    try:
+        if not file_args.force:
+            targets = _batch_output_sets(file_args, path, output_dir, expand_backups)
+            if targets and all(any(os.path.lexists(target) for target in paths)
+                               for paths, _, _ in targets):
+                return True
+        if detected == "CSV" and not path.lower().endswith(".rcz") and os.path.isfile(path):
+            from .channels import CH_GPS_LATITUDE, CH_GPS_LONGITUDE
+            from .parsers.csv_parser import _csv_header
+
+            # No data values or ownership inference. Generic CSV names are literal;
+            # stream to the real header (or EOF for the first-row fallback), so a
+            # later telemetry header never becomes a false cheap-work hint.
+            with open(path, encoding="utf-8", errors="ignore") as stream:
+                _, names = _csv_header(stream)
+            return not {CH_GPS_LATITUDE, CH_GPS_LONGITUDE}.issubset(names)
+    except Exception:
+        # Uncertain/unreadable inputs remain worker work; conversion diagnoses them.
+        return False
+    return False
+
+
+def _batch_worker_failure(task, exc):
+    index, fpath, _, detected = task
+    return index, fpath, detected, ConversionResult(
+        status="failed",
+        error={"code": type(exc).__name__.upper(), "stage": "batch.worker", "message": str(exc)},
+    )
+
+
 def _batch_scheduled_results(args, tasks, jobs, expand_backups):
     """Run the head of each independent queue; unlock its successor on completion."""
     import concurrent.futures
@@ -829,7 +862,21 @@ def _batch_scheduled_results(args, tasks, jobs, expand_backups):
             yield _batch_single_file_task(task)
         return
 
-    jobs = min(jobs, len(groups))
+    inline = {task[0]: _batch_inline_hint(task, args.output_dir, expand_backups) for task in tasks}
+    parallel_groups = sum(any(not inline[task[0]] for task in group) for group in groups)
+
+    def run_inline(task):
+        try:
+            return _batch_single_file_task(task)
+        except Exception as exc:
+            return _batch_worker_failure(task, exc)
+
+    if parallel_groups < 2:
+        for task in tasks:
+            yield run_inline(task)
+        return
+
+    jobs = min(jobs, parallel_groups)
     if os.name == "nt":
         jobs = min(jobs, 61)  # Documented ProcessPoolExecutor limit on Windows.
     print(f"Batch parallel mode: {len(tasks)} files with {jobs} workers")
@@ -840,22 +887,24 @@ def _batch_scheduled_results(args, tasks, jobs, expand_backups):
         pending = {}
 
         def submit_next(queue):
-            task = next(queue, None)
-            if task is None:
-                return
-            # Workers receive these immutable indexes once via their initializer.
-            del task[2]._protected_sources
-            del task[2]._protected_file_ids
-            try:
-                future = pool.submit(_batch_single_file_task, task)
-            except concurrent.futures.BrokenExecutor as exc:
-                # A worker may have died before this successor could be submitted.
-                future = concurrent.futures.Future()
-                future.set_exception(exc)
-            pending[future] = (task, queue)
+            for task in queue:
+                if inline[task[0]]:
+                    yield run_inline(task)
+                    continue
+                # Workers receive these immutable indexes once via their initializer.
+                del task[2]._protected_sources
+                del task[2]._protected_file_ids
+                try:
+                    future = pool.submit(_batch_single_file_task, task)
+                except concurrent.futures.BrokenExecutor as exc:
+                    # A worker may have died before this successor could be submitted.
+                    future = concurrent.futures.Future()
+                    future.set_exception(exc)
+                pending[future] = (task, queue)
+                break
 
         for group in groups:
-            submit_next(iter(group))
+            yield from submit_next(iter(group))
         while pending:
             done, _ = concurrent.futures.wait(pending, return_when=concurrent.futures.FIRST_COMPLETED)
             for future in done:
@@ -863,13 +912,9 @@ def _batch_scheduled_results(args, tasks, jobs, expand_backups):
                 try:
                     record = future.result()
                 except Exception as exc:
-                    index, fpath, _, detected = task
-                    record = (index, fpath, detected, ConversionResult(
-                        status="failed",
-                        error={"code": type(exc).__name__.upper(), "stage": "batch.worker", "message": str(exc)},
-                    ))
+                    record = _batch_worker_failure(task, exc)
                 yield record
-                submit_next(queue)
+                yield from submit_next(queue)
 
 
 def _batch_prepare_file(args, fpath, expand_backups, output_dir, skipped, failed):

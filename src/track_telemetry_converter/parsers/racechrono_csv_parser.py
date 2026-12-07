@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import math
 import re
+from itertools import islice
 
 import numpy as np
 
@@ -374,85 +375,123 @@ def _record_racechrono_provenance(data_log, winners, aim_gr86_pps=False):
         record_yaw_source(data_log, f"racechrono_recorded_{yaw_raw}")
 
 
+_RACECHRONO_CHUNK_ROWS = 2048
+_DECIMAL_SUFFIX = re.compile(r"\.(\S*)")
+
+
+def _racechrono_numeric_column(cells, *, track_decimals=True):
+    """Bulk-convert an object-string column, retaining a cell-local fallback.
+
+    Object conversion uses Python's float grammar (including Unicode digits and
+    underscores), unlike fromstring's permissive/truncating numeric grammar.
+    Empty/short cells are masked before conversion. A bad or quoted cell only
+    sends its column in this bounded chunk through the historical scalar path.
+    """
+    valid = cells != ""
+    present = cells[valid]
+    decimals = 0
+    try:
+        numbers = present.astype(np.float64)
+    except ValueError:
+        numbers = np.empty(len(cells), dtype=np.float64)
+        for i in np.flatnonzero(valid):
+            s = cells[i].strip()
+            if s[:1] in ('"', "'") or s[-1:] in ('"', "'"):
+                s = s.strip('"').strip("'")
+            try:
+                numbers[i] = float(s)
+            except ValueError:
+                valid[i] = False
+                continue
+            if track_decimals:
+                dot = s.find(".")
+                if dot >= 0:
+                    decimals = max(decimals, len(s) - dot - 1)
+        return numbers[valid], valid, decimals
+
+    if track_decimals and len(present):
+        # All cells here are valid, unquoted float tokens. Their only whitespace
+        # is at the edges, so this C-level scan counts the suffix after the dot
+        # just like strip/find/len, including exponent text, without those
+        # Python calls per cell. Quoted cells use the exact scalar rule above:
+        # whitespace exposed by quote stripping must still count in decimals.
+        suffixes = _DECIMAL_SUFFIX.findall("\n".join(present))
+        decimals = max(map(len, suffixes), default=0)
+    return numbers, valid, decimals
+
+
 def _parse_racechrono_rows(log_lines, header_idx, col_specs, lap_number_idx, target_lap_str):
-    """Single pass over data rows; return per-lap timing metadata."""
+    """Parse bounded row chunks; return the unchanged per-lap timing metadata."""
     col_decimals = [0] * len(col_specs)
     chan_buffers = [([], []) for _ in col_specs]
-    _quotes = ('"', "'")
-
+    width = max((spec[0] for spec in col_specs), default=0) + 1
+    lines = islice(log_lines, header_idx + 1, None)
     laps_timing = {}
-    # Single pass over data rows: split once, validate the timestamp, apply
-    # the lap filter, and append samples. (Previously this split every line
-    # twice and held all rows in memory as valid_lines.)
-    for line in log_lines[header_idx + 1:]:
-        values = line.strip("\n").split(",")
-        if not values or not values[0]:
-            continue
-        n_vals = len(values)
 
-        if lap_number_idx != -1 and lap_number_idx < n_vals:
-            lap_val = values[lap_number_idx]
-            s = lap_val.strip()
-            if s[:1] in _quotes or s[-1:] in _quotes:
-                s = s.strip('"').strip("'")
-            lap_val = s
-            if target_lap_str and lap_val != target_lap_str:
+    while True:
+        rows = []
+        lap_labels = []
+        consumed = 0
+        for line in islice(lines, _RACECHRONO_CHUNK_ROWS):
+            consumed += 1
+            values = line.strip("\n").split(",")
+            if not values[0]:
                 continue
-        else:
-            lap_val = "1"
-
-        t_str = values[0].strip()
-        if t_str[:1] in _quotes or t_str[-1:] in _quotes:
-            t_str = t_str.strip('"').strip("'")
-        try:
-            t = float(t_str)
-        except ValueError:
+            if lap_number_idx != -1 and lap_number_idx < len(values):
+                lap_val = values[lap_number_idx].strip()
+                if lap_val[:1] in ('"', "'") or lap_val[-1:] in ('"', "'"):
+                    lap_val = lap_val.strip('"').strip("'")
+                if target_lap_str and lap_val != target_lap_str:
+                    continue
+            else:
+                # Historical behavior: missing lap cells bypass the filter.
+                lap_val = "1"
+            rows.append(values)
+            lap_labels.append(lap_val)
+        if not consumed:
+            break
+        if not rows:
             continue
 
-        # Record lap start/end times
-        lap_info = laps_timing.get(lap_val)
-        if lap_info is None:
-            laps_timing[lap_val] = {"start_time": t, "end_time": t, "messages_count": 1}
-        else:
-            lap_info["end_time"] = t
-            lap_info["messages_count"] += 1
+        cells = np.full((len(rows), width), "", dtype=object)
+        for i, row in enumerate(rows):
+            n = min(len(row), width)
+            cells[i, :n] = row[:n]
+        del rows
+        timestamps, time_valid, _ = _racechrono_numeric_column(
+            cells[:, 0], track_decimals=False,
+        )
+        cells = cells[time_valid]
+        for i, t in zip(np.flatnonzero(time_valid), timestamps, strict=True):
+            lap_val = lap_labels[i]
+            t = float(t)
+            lap_info = laps_timing.get(lap_val)
+            if lap_info is None:
+                laps_timing[lap_val] = {"start_time": t, "end_time": t, "messages_count": 1}
+            else:
+                lap_info["end_time"] = t
+                lap_info["messages_count"] += 1
 
         for k, (val_idx, _, factor, offset) in enumerate(col_specs):
-            if val_idx >= n_vals:
-                continue
-
-            s = values[val_idx].strip()
-            if not s:
-                continue
-            if s[:1] in _quotes or s[-1:] in _quotes:
-                s = s.strip('"').strip("'")
-                if not s:
-                    continue
-
-            try:
-                val = float(s)
-            except ValueError:
+            numbers, valid, decimals = _racechrono_numeric_column(cells[:, val_idx])
+            col_decimals[k] = max(col_decimals[k], decimals)
+            if not len(numbers):
                 continue
             if factor != 1.0 or offset:
-                val = (val + offset) * factor
-
+                # Separate operations preserve (raw + offset) * factor, including
+                # signed zero, overflow and rounding; never fuse or reorder.
+                with np.errstate(invalid="ignore", over="ignore", under="ignore"):
+                    numbers = (numbers + offset) * factor
             ts_buf, val_buf = chan_buffers[k]
-            ts_buf.append(t)
-            val_buf.append(val)
-
-            dot = s.find(".")
-            if dot >= 0:
-                d = len(s) - dot - 1
-                if d > col_decimals[k]:
-                    col_decimals[k] = d
+            ts_buf.append(timestamps[valid])
+            val_buf.append(numbers)
 
     for k, (_, channel, _, _) in enumerate(col_specs):
         if col_decimals[k] > channel.decimals:
             channel.decimals = col_decimals[k]
         ts_buf, val_buf = chan_buffers[k]
         if ts_buf:
-            channel.set_samples(ts_buf, val_buf)
-
+            channel.set_samples(np.concatenate(ts_buf), np.concatenate(val_buf))
     return laps_timing
 
 

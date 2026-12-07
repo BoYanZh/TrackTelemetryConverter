@@ -30,6 +30,32 @@ def _max_text_decimals(cells):
     return int(np.char.str_len(tail[has_dot]).max())
 
 
+def _csv_header(log_lines):
+    """Select the actual generic CSV header from a line iterable, without parsing data."""
+    import csv
+
+    first = None
+    for i, line in enumerate(log_lines):
+        if first is None:
+            first = line
+        line_clean = line.strip().strip('"').strip("'")
+        if not line_clean:
+            continue
+        try:
+            parts = [p.strip().strip('"').strip("'") for p in next(csv.reader([line_clean]))]
+        except Exception:
+            parts = [p.strip().strip('"').strip("'") for p in line_clean.split(",")]
+        if len(parts) >= 2 and parts[0].lower() in ("time", "time (s)", "timestamp"):
+            header_index, header = i, line
+            break
+    else:
+        if first is None:
+            raise IndexError("list index out of range")
+        header_index, header = 0, first
+    names = [name.strip().strip('"').strip("'") for name in header.strip("\n").split(",")[1:]]
+    return header_index, names
+
+
 def parse_csv_log(data_log, log_lines):
     """ Creates channels populated with messages from a CSV log file.
 
@@ -44,24 +70,8 @@ def parse_csv_log(data_log, log_lines):
     """
     data_log.clear()
 
-    # 1. Dynamically locate Data Header Line
-    data_header_idx = 0
-    import csv
-    for i, line in enumerate(log_lines):
-        line_clean = line.strip().strip('"').strip("'")
-        if not line_clean:
-            continue
-        try:
-            parts = [p.strip().strip('"').strip("'") for p in next(csv.reader([line_clean]))]
-        except Exception:
-            parts = [p.strip().strip('"').strip("'") for p in line_clean.split(",")]
-        if len(parts) >= 2 and parts[0].lower() in ("time", "time (s)", "timestamp"):
-            data_header_idx = i
-            break
-
-    # Get the channel names, ignore the first column as it is assumed to be time
-    header = log_lines[data_header_idx].strip("\n")
-    channel_names = [name.strip().strip('"').strip("'") for name in header.split(",")[1:]]
+    # Share header selection with batch routing; retain all data parsing below.
+    data_header_idx, channel_names = _csv_header(log_lines)
 
     # MoTeC channel names are limited to 32 characters; longer header fields
     # are file metadata (e.g. COBB "AP Info" trailers), not data channels.

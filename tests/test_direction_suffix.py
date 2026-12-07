@@ -389,7 +389,8 @@ def test_venue_is_bidirectional_matches_nothing_shipped():
 @pytest.mark.parametrize("extension", ["csv", "rcz"])
 def test_direction_flag_does_not_skip_plain_input_beside_converted_cw_name(tmp_path, jobs, extension):
     """A neighbour's plain output is not this non-ACTI input's directional output."""
-    for stem in ("session", "session_cw"):
+    # Two independent new inputs must still run in parallel beside a cheap skip.
+    for stem in ("session", "session_cw", "independent"):
         path = tmp_path / f"{stem}.{extension}"
         if extension == "csv":
             shutil.copyfile(os.path.join(EXAMPLES, "aim_solo_sample.csv"), path)
@@ -410,13 +411,16 @@ def test_direction_flag_does_not_skip_plain_input_beside_converted_cw_name(tmp_p
     assert (tmp_path / "session.ld").is_file(), result.stdout + result.stderr
     assert (tmp_path / "session.ldx").is_file()
     assert (tmp_path / "session_cw.ld").read_bytes() == previous
-    assert "1 converted" in result.stdout and "1 skipped" in result.stdout
+    assert (tmp_path / "independent.ld").is_file()
+    assert (tmp_path / "independent.ldx").is_file()
+    assert "2 converted" in result.stdout and "1 skipped" in result.stdout
     if jobs == 2:
         assert "using serial conversion" not in result.stdout.lower(), result.stdout
-        assert "Batch parallel mode: 2 files with 2 workers" in result.stdout
+        assert "Batch parallel mode: 3 files with 2 workers" in result.stdout
     rerun = subprocess.run(command, capture_output=True, text=True, cwd=ROOT, timeout=30)
     assert rerun.returncode == 0, rerun.stdout + rerun.stderr
-    assert "0 converted, 2 skipped, 0 failed" in rerun.stdout
+    assert "0 converted, 3 skipped, 0 failed" in rerun.stdout
+    assert "Batch parallel mode" not in rerun.stdout
     assert "Parsed" not in rerun.stdout
 
 

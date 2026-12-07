@@ -644,7 +644,6 @@ def test_parallel_batch_sends_input_index_only_at_worker_initialization(tmp_path
     for index in range(3):
         source = tmp_path / f"session{index}.csv"
         _copy_fixture("racechrono_sample.csv", source)
-        source.with_suffix(".ld").write_bytes(b"existing output")
     initialized = []
     submitted = []
     monkeypatch.setattr(cli, "_batch_worker_sources", frozenset())
@@ -673,7 +672,7 @@ def test_parallel_batch_sends_input_index_only_at_worker_initialization(tmp_path
     monkeypatch.setattr(concurrent.futures, "ProcessPoolExecutor", InlinePool)
     result = _run_cli_in_process([str(tmp_path), "AUTO", "--jobs", "2"])
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "0 converted, 3 skipped" in result.stdout
+    assert "3 converted, 0 skipped" in result.stdout
     assert len(initialized) == 1 and len(initialized[0]) == 3
     assert isinstance(initialized[0], frozenset)
     assert len(submitted) == 3

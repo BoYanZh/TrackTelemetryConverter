@@ -314,6 +314,256 @@ def test_new_dos_short_name_alias_preserves_serial_order(tmp_path, monkeypatch, 
             assert left.data.tobytes() == right.data.tobytes()
 
 
+@pytest.mark.parametrize("force", [False, True])
+def test_inline_csv_successor_waits_while_new_csv_inputs_are_parallel(tmp_path, monkeypatch, force):
+    source, output = tmp_path / "source", tmp_path / "output"
+    # CSV's real header can follow a non-telemetry-looking preamble. These
+    # filenames deliberately resemble artifacts; names must not select routing.
+    telemetry = "metadata\n'Timestamp','GPS Latitude','GPS Longitude'\n0,38,-122\n1,38.001,-122.001\n"
+    first = source / "a" / "manifest.csv"
+    successor = source / "b" / "manifest.csv"
+    independent = source / "c" / "video_record.csv"
+    for path, content in [(first, telemetry), (successor, "Time (s),map_x\n0,10\n1,20\n"),
+                          (independent, telemetry)]:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+    calls = _observe_order(monkeypatch, [first, successor], independent)
+    convert = cli.convert_request
+    threads = {}
+    submitted = []
+
+    def observed(request):
+        threads[request.source] = threading.get_ident()
+        return convert(request)
+
+    class ObservedPool(concurrent.futures.ThreadPoolExecutor):
+        def submit(self, fn, *args, **kwargs):
+            submitted.append(args[0][1])
+            return super().submit(fn, *args, **kwargs)
+
+    monkeypatch.setattr(cli, "convert_request", observed)
+    monkeypatch.setattr(concurrent.futures, "ProcessPoolExecutor", ObservedPool)
+    options = ["--force"] if force else []
+    result = _run_cli_in_process([
+        str(source), "AUTO", "--recursive", "--output-dir", str(output), "--jobs", "14", *options,
+    ])
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "2 converted, 1 skipped, 0 failed" in result.stdout
+    assert sorted(submitted) == sorted(map(str, (first, independent)))
+    assert threads[str(successor)] == threading.get_ident()
+    assert calls.index(("finish", str(first))) < calls.index(("start", str(successor)))
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_gpsless_csv_rerun_uses_real_conversion_without_starting_pool(tmp_path, monkeypatch, force):
+    # Include both fallback first-row schemas and a dynamically located header.
+    contents = [
+        "file_id,url\nabc,https://example.com/a\n",
+        "video_t,map_x,map_y\n0,10,20\n1,11,21\n",
+        "metadata\n'Time','Throttle Pos'\n0,10\n1,20\n",
+    ]
+    for index, content in enumerate(contents):
+        (tmp_path / f"artifact{index}.csv").write_text(content, encoding="utf-8")
+    args, tasks = _prepared_tasks(tmp_path, ["--force"] if force else [])
+    convert = cli.convert_request
+    requests = []
+
+    def observed(request):
+        assert request.options._protected_sources is args._protected_sources
+        requests.append(request)
+        return convert(request)
+
+    def forbidden_pool(**_kwargs):
+        pytest.fail("GPS-less CSV schemas must not pay process-pool startup")
+
+    monkeypatch.setattr(cli, "convert_request", observed)
+    monkeypatch.setattr(concurrent.futures, "ProcessPoolExecutor", forbidden_pool)
+    records = list(cli._batch_scheduled_results(args, tasks, 14, False))
+    assert [request.source for request in requests] == [task[1] for task in tasks]
+    assert all(record[3].error and record[3].error["code"] == "NO_VALID_TELEMETRY" for record in records)
+    assert all(record[3].status == "skipped" for record in records)
+    assert not list(tmp_path.glob("*.ld*"))
+
+
+def test_existing_outputs_rerun_does_not_start_pool_or_parse(tmp_path, monkeypatch):
+    for stem in "abc":
+        _copy_csv(tmp_path / f"{stem}.csv")
+    args, tasks = _prepared_tasks(tmp_path)
+    for stem in "abc":
+        (tmp_path / f"{stem}.ldx").write_text("existing output", encoding="utf-8")
+    convert = cli.convert_request
+    seen = []
+
+    def observed(request):
+        seen.append(request.source)
+        return convert(request)
+
+    def forbidden_pool(**_kwargs):
+        pytest.fail("already blocked outputs must not pay process-pool startup")
+
+    def forbidden_load(*_args, **_kwargs):
+        pytest.fail("real conversion must retain the existing-output preparse guard")
+
+    monkeypatch.setattr(cli, "convert_request", observed)
+    monkeypatch.setattr(concurrent.futures, "ProcessPoolExecutor", forbidden_pool)
+    monkeypatch.setattr("track_telemetry_converter.conversion.load_log_data", forbidden_load)
+    records = list(cli._batch_scheduled_results(args, tasks, 14, False))
+    assert seen == [task[1] for task in tasks]
+    assert all(record[3].error and record[3].error["code"] == "OUTPUT_EXISTS" for record in records)
+
+
+def test_shared_csv_header_preserves_metadata_overlong_and_duplicate_columns(tmp_path, capsys):
+    from track_telemetry_converter.log import DataLog
+    from track_telemetry_converter.parsers.csv_parser import _csv_header
+
+    long_name = "metadata_column_" + "x" * 40
+    content = (
+        "GPS Latitude,GPS Longitude are only metadata\n\n"
+        f"'Timestamp','value','{long_name}','value','GPS Latitude','GPS Longitude'\n"
+        "0,10,20,30,38,-122\n1,11,21,31,38.001,-122.001\n"
+    )
+    path = tmp_path / "header.csv"
+    path.write_text(content, encoding="utf-8")
+    with path.open(encoding="utf-8") as stream:
+        assert _csv_header(stream) == (2, ["value", long_name, "value", "GPS Latitude", "GPS Longitude"])
+    assert capsys.readouterr().out == "", "the shared header seam must be pure"
+    log = DataLog()
+    log.from_csv_log(content.splitlines(keepends=True))
+    assert "Ignoring over-long CSV column" in capsys.readouterr().out
+    assert list(log.channels) == ["value", "GPS Latitude", "GPS Longitude"]
+    # Preserve the existing compacted-column mapping and duplicate-last winner.
+    assert list(log.channels["value"].values) == [20, 21]
+    assert list(log.channels["GPS Latitude"].values) == [30, 31]
+    assert list(log.channels["GPS Longitude"].values) == [38, 38.001]
+    args, tasks = _prepared_tasks(tmp_path)
+    assert not cli._batch_inline_hint(tasks[0], args.output_dir, False)
+
+
+@pytest.mark.parametrize("unavailable", ["nonregular", "unreadable"])
+def test_uncertain_csv_routing_keeps_real_worker_results(tmp_path, monkeypatch, unavailable):
+    for stem in "abc":
+        (tmp_path / f"{stem}.csv").write_text(
+            "Timestamp,GPS Latitude,GPS Longitude\n0,38,-122\n1,38.001,-122.001\n",
+            encoding="utf-8",
+        )
+    args, tasks = _prepared_tasks(tmp_path)
+    bad_path = tasks[0][1]
+    if unavailable == "nonregular":
+        Path(bad_path).unlink()
+        Path(bad_path).mkdir()
+    else:
+        real_open = open
+
+        def unavailable_probe(path, *args, **kwargs):
+            if path == bad_path:
+                raise PermissionError("header probe denied")
+            return real_open(path, *args, **kwargs)
+
+        # Only deny the scheduler's speculative read; real conversion remains
+        # authoritative and still works if the transient probe error clears.
+        monkeypatch.setattr(cli, "open", unavailable_probe, raising=False)
+    assert not cli._batch_inline_hint(tasks[0], args.output_dir, False)
+    monkeypatch.setattr(concurrent.futures, "ProcessPoolExecutor", concurrent.futures.ThreadPoolExecutor)
+    records = list(cli._batch_scheduled_results(args, tasks, 2, False))
+    assert sorted(record[0] for record in records) == [1, 2, 3]
+    result = next(record[3] for record in records if record[1] == bad_path)
+    assert result.status == ("failed" if unavailable == "nonregular" else "success")
+    assert sum(record[3].status == "success" for record in records) == (2 if unavailable == "nonregular" else 3)
+
+
+@pytest.mark.parametrize("invalid", ["option", "protection", "changed_target"])
+def test_existing_target_hint_never_invents_skip_or_bypasses_validation(tmp_path, monkeypatch, invalid):
+    for stem in "abc":
+        _copy_csv(tmp_path / f"{stem}.csv")
+    args, tasks = _prepared_tasks(tmp_path)
+    for task in tasks:
+        target = str(Path(task[1]).with_suffix(".ldx"))
+        Path(target).write_text("existing output", encoding="utf-8")
+        if invalid == "option":
+            task[2].frequency = "not-a-frequency"
+        elif invalid == "protection":
+            task[2]._protected_sources = args._protected_sources | {os.path.normcase(os.path.realpath(target))}
+    convert = cli.convert_request
+    seen = []
+
+    def observed(request):
+        seen.append(request.source)
+        if invalid == "changed_target":
+            Path(request.source).with_suffix(".ldx").unlink()
+        return convert(request)
+
+    def forbidden_pool(**_kwargs):
+        pytest.fail("the scheduling hint must route these tasks to real parent conversions")
+
+    monkeypatch.setattr(cli, "convert_request", observed)
+    monkeypatch.setattr(concurrent.futures, "ProcessPoolExecutor", forbidden_pool)
+    records = list(cli._batch_scheduled_results(args, tasks, 14, False))
+    assert seen == [task[1] for task in tasks]
+    assert all(record[3].status == ("success" if invalid == "changed_target" else "failed") for record in records)
+    assert all(not record[3].error or record[3].error["code"] != "OUTPUT_EXISTS" for record in records)
+
+
+@pytest.mark.parametrize("backup", [False, True])
+def test_blocked_fanout_and_csv_artifacts_need_no_pool(tmp_path, monkeypatch, backup):
+    (_write_backup_rcz if backup else _write_root_multistint_rcz)(tmp_path / "archive.rcz")
+    (tmp_path / "artifact.csv").write_text("video_t,map_x\n0,10\n1,20\n", encoding="utf-8")
+    args, tasks = _prepared_tasks(tmp_path, ["--session", "all"])
+    for task in tasks:
+        if task[3] == "RCZ":
+            for targets, _, _ in cli._batch_output_sets(task[2], task[1], args.output_dir, True):
+                Path(targets[1]).parent.mkdir(parents=True, exist_ok=True)
+                Path(targets[1]).write_text("existing output", encoding="utf-8")
+
+    def forbidden_pool(**_kwargs):
+        pytest.fail("fully blocked fanout and GPS-less CSVs require no workers")
+
+    monkeypatch.setattr(concurrent.futures, "ProcessPoolExecutor", forbidden_pool)
+    records = list(cli._batch_scheduled_results(args, tasks, 14, True))
+    errors = [record[3].error for record in records]
+    assert all(error is not None for error in errors)
+    assert sorted(error["code"] for error in errors if error is not None) == ["NO_VALID_TELEMETRY", "OUTPUT_EXISTS"]
+    assert all(record[3].status == "skipped" for record in records)
+
+
+def test_broken_pool_releases_inline_successor_to_real_protected_conversion(tmp_path, monkeypatch):
+    for stem in "ac":
+        _copy_csv(tmp_path / f"{stem}.csv")
+    (tmp_path / "b.csv").write_text("Time,map_x\n0,10\n1,20\n", encoding="utf-8")
+    args, tasks = _prepared_tasks(tmp_path)
+    monkeypatch.setattr(cli, "_batch_output_groups", lambda *_: [tasks[:2], tasks[2:]])
+    convert = cli.convert_request
+    seen = []
+
+    def observed(request):
+        assert request.options._protected_sources is args._protected_sources
+        seen.append(request.source)
+        return convert(request)
+
+    class BrokenPool:
+        def __init__(self, **_kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def submit(self, _worker, _task):
+            raise concurrent.futures.BrokenExecutor("worker terminated")
+
+    monkeypatch.setattr(cli, "convert_request", observed)
+    monkeypatch.setattr(concurrent.futures, "ProcessPoolExecutor", BrokenPool)
+    records = list(cli._batch_scheduled_results(args, tasks, 2, False))
+    assert seen == [tasks[1][1]]
+    assert [record[0] for record in records].index(1) < [record[0] for record in records].index(2)
+    assert sorted(record[3].status for record in records) == ["failed", "failed", "skipped"]
+    inline_error = next(record[3] for record in records if record[0] == 2).error
+    assert inline_error is not None
+    assert inline_error["code"] == "NO_VALID_TELEMETRY"
+    assert all(record[3].error and record[3].error["stage"] == "batch.worker" for record in records if record[3].status == "failed")
+
+
 def test_broken_pool_records_unsent_successors_instead_of_aborting_batch(tmp_path, monkeypatch):
     for stem in "abc":
         _copy_csv(tmp_path / f"{stem}.csv")
